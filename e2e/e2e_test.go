@@ -120,12 +120,11 @@ func setup(t *testing.T) (replay, tmp, db string, stopDB func()) {
 		time.Sleep(100 * time.Millisecond)
 	}
 	sql := exec.Command(filepath.Join(bin, "mysql"+exe), client...)
-	sql.Stdin = strings.NewReader(`CREATE DATABASE demo CHARACTER SET utf8mb4; USE demo;
-		CREATE TABLE customers (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(50), email VARCHAR(90) UNIQUE);
-		CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, total DECIMAL(9,2), note VARCHAR(90), created_at DATETIME, big LONGTEXT);
-		CREATE TABLE views (id INT AUTO_INCREMENT PRIMARY KEY, order_id INT, who VARCHAR(50));
-		INSERT INTO customers VALUES (1, 'Ada', 'ada@example.com');
-		INSERT INTO orders VALUES (1, 1, 10.5, 'sugar', '2020-01-01', REPEAT('x', 17000000)), (2, 99, 20, 'naïve 日本 🎲', '2020-01-01', NULL);`)
+	schema, err := os.ReadFile("app/mysql.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	sql.Stdin = bytes.NewReader(schema)
 	if out, err := sql.CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
@@ -281,8 +280,27 @@ func languages(t *testing.T, tmp string) map[string][]string {
 	} else {
 		t.Log("python skipped: PyMySQL is not installed")
 	}
+	// These know only /order, with MySQL or PostgreSQL, and /pay.
+	if _, err := os.Stat("app/java/lib"); err == nil {
+		langs["java"] = []string{"java", "-cp", "app/java/lib/*", "app/java/App.java"}
+	} else {
+		t.Log("java skipped: no libraries in app/java/lib")
+	}
+	if _, err := os.Stat("app/csharp/out/app.dll"); err == nil {
+		langs["csharp"] = []string{"dotnet", "app/csharp/out/app.dll"}
+	} else {
+		t.Log("csharp skipped: the app is not built in app/csharp/out")
+	}
+	if exec.Command("ruby", "-e", "require 'mysql2'; require 'pg'").Run() == nil {
+		langs["ruby"] = []string{"ruby", "app/ruby/app.rb"}
+	} else {
+		t.Log("ruby skipped: mysql2 or pg is not installed")
+	}
 	return langs
 }
+
+// fullApp reports whether a sample app has the routes for Redis and MongoDB.
+func fullApp(name string) bool { return name != "java" && name != "csharp" && name != "ruby" }
 
 // The failing request comes after the one in which its statement was prepared.
 func TestLanguages(t *testing.T) {
@@ -297,6 +315,12 @@ func TestLanguages(t *testing.T) {
 		s.stopRec()
 		sessions[name] = s
 	}
+	count := func() string {
+		return query(t, exec.Command(filepath.Join(os.Getenv("REPLAY_MYSQL_BIN"), "mysql"), "--no-defaults", "-h127.0.0.1", "-P"+port(db), "-uroot", "-N", "-e", "SELECT COUNT(*) FROM demo.views"))
+	}
+	for _, s := range sessions {
+		s.readOnly(t, "/order?id=2", count, "--db", db, "--set", "DB_PORT={mysql_port}", "--set", "APP_PORT={app_port}")
+	}
 	stopDB()
 	for name, s := range sessions {
 		t.Run(name, func(t *testing.T) {
@@ -304,6 +328,16 @@ func TestLanguages(t *testing.T) {
 			s.run(t, ids[name], 0, []string{"DEMO_MODE=fixed"}, "FIXED")
 		})
 	}
+}
+
+// looksUp knows how the sample apps pass the ID.
+func looksUp(e *tape.Event, id string) bool {
+	if e.Op == mysqlQuery {
+		return strings.HasSuffix(e.SQL, "'"+id+"'") || strings.Contains(e.SQL, "o.id = "+id+" ")
+	}
+	return bytes.HasSuffix(e.Args, []byte(id)) || // a string, the only parameter
+		bytes.Contains(e.Args, []byte("\x01"+id+"\x13")) || // followed by a date as text
+		bytes.Contains(e.Args, []byte{0x0c, 0, id[0] - '0', 0, 0, 0}) // a number after the types
 }
 
 // Parallel requests must not leak into each other's recordings.
@@ -355,7 +389,7 @@ func TestConcurrent(t *testing.T) {
 						continue
 					}
 					lookups++
-					if !bytes.HasSuffix(e.Args, []byte(id)) && !strings.HasSuffix(e.SQL, "'"+id+"'") {
+					if !looksUp(e, id) {
 						t.Errorf("recording of order %s contains a query for another order: %s %q", id, e.SQL, e.Args)
 					}
 				}
@@ -428,8 +462,8 @@ func TestOutboundLanguages(t *testing.T) {
 	all := map[string]recorded{}
 	for name, command := range languages(t, tmp) {
 		apiURL := "API_URL=https://example.com"
-		if name == "go" && runtime.GOOS == "windows" {
-			apiURL = "API_URL=http://example.com" // Go ignores SSL_CERT_FILE there
+		if (name == "go" || name == "csharp") && runtime.GOOS == "windows" {
+			apiURL = "API_URL=http://example.com" // SSL_CERT_FILE is ignored there
 		}
 		before := hits.Load()
 		s := record(t, replay, filepath.Join(tmp, "tapes-"+name), db, command, upstream, []string{apiURL}, "--upstream-ca", ca)

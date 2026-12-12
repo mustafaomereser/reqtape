@@ -2,7 +2,9 @@
 
 Record a failing request in production, then replay it on your machine **without the database or the APIs it talked to**. Fix the code, replay again, and see whether the same request now succeeds.
 
-replay works at the protocol level (HTTP, MySQL, PostgreSQL, Redis), so it does not care what language the app is written in. It is tested with PHP, Node.js, Python and Go.
+replay works at the protocol level (HTTP, MySQL, PostgreSQL, Redis, MongoDB), so it does not care what language the app is written in. It is tested with PHP, Node.js, Python, Go, Java, C# and Ruby.
+
+If you cannot run anything on the server, as with most shared hosting, a Cloudflare Worker can [capture the failing requests](#sites-behind-cloudflare) instead.
 
 > **Early prototype. Not ready for production use**, see [Limitations](#limitations).
 
@@ -34,14 +36,61 @@ You can also start the app yourself: run `replay record` without a command, then
 | could not run | 2 |
 | `INCOMPLETE RECORDING` | 3 |
 
-For PostgreSQL, add `--pg 127.0.0.1:5432` and use `{postgres_port}`. For Redis, see [Other services](#other-services).
+### Databases
+
+| Database | Flag | Address for the app | Flag for another local address (`run`) |
+|---|---|---|---|
+| MySQL, MariaDB | `--db 127.0.0.1:3306` (default) | `{mysql}`, `{mysql_port}` | `--db-listen` |
+| PostgreSQL | `--pg 127.0.0.1:5432` | `{postgres}`, `{postgres_port}` | `--pg-listen` |
+| Redis | `--redis 127.0.0.1:6379` | `{redis}`, `{redis_port}` | `--redis-listen` |
+| MongoDB | `--mongo 127.0.0.1:27017` | `{mongo}`, `{mongo_port}` | `--mongo-listen` |
+
+The first address is the real server. Write it as `tls://HOST:PORT` to encrypt the connection; `--upstream-ca` adds a CA of your own, and `tls+insecure://` accepts any certificate. The app's own connection to replay is local and has to be unencrypted.
+
+For MongoDB, use a connection string with `{mongo}` as the only host. Passwords work while recording, but replay cannot check them later: give `run` a connection string without user and password, e.g. `--set MONGO_URL=mongodb://{mongo}/`.
+
+### Read-only
+
+`replay record --read-only` lets you run a local copy of the app against real data without changing it. Reads are passed on. Simple writes are answered as if they had succeeded, but are not executed. Everything else that could change data is refused, and so are outbound calls other than GET. MySQL and PostgreSQL are also told to refuse writes themselves. Mail sent over SMTP and anything else that does not go through replay is **not** stopped.
+
+## Sites behind Cloudflare
+
+When replay cannot run where the app runs, a Worker in your Cloudflare account keeps the failing requests, and your computer does the rest. Nothing is installed on the server.
+
+```sh
+# 1. Create the Worker and deploy it to your account.
+replay cloudflare init --route "example.com/*"
+cd replay-worker && npx wrangler deploy && cd ..
+
+# 2. Download what failed.
+replay fetch
+
+# 3. Run one of them locally, against the real database, read-only.
+replay reproduce --db tls://db.example.com:3306 --set DB_PORT={mysql_port} 20261212-194049-8508df66 -- php -S {app} -t public
+
+# 4. That made a complete recording. From here on, the database is not needed.
+replay run --set DB_PORT={mysql_port} 8f3a12cd -- php -S {app} -t public
+```
+
+The Worker passes every request on unchanged. When the answer is a server error, it encrypts the request with your public key and stores it in Workers KV for 7 days (`--keep-days`). Only `.replay/cloudflare.json` on your computer can decrypt it; Cloudflare stores neither that key nor the token for downloading.
+
+Step 3 needs a way to the database: an SSH tunnel (`ssh -L 3306:127.0.0.1:3306 user@host`) or the remote access that many hosting panels offer.
+
+Things to know:
+
+- Set the route to **Fail open** in the Cloudflare dashboard. The free plan has 100,000 requests a day for all Workers together, and by default visitors see an error after that. Narrow the route if the site has many static files.
+- The free plan allows 1,000 KV writes a day, so the same failure is stored at most once a minute, and at most 10 failures a minute in total. These limits are approximate, because Cloudflare runs many copies of a Worker.
+- The request is captured, not the data as it was then. If the data has changed, the error may not come back. `reproduce` says so.
+- Errors caused by a write, such as a duplicate key, do not show up read-only. Use `--allow-writes` with a copy of the database.
+- Request bodies over 1 MB are not captured. Sessions stored in files on the server are not available locally.
+- The Worker sees only requests that go through Cloudflare (the orange cloud in the DNS settings).
 
 ## How it works
 
 | Traffic | Recording | Replay |
 |---|---|---|
 | Incoming request | reverse proxy in front of the app | sent again by replay |
-| MySQL, PostgreSQL | proxy in front of the database | fake server that answers from the recording |
+| Databases | proxy in front of the database | fake server that answers from the recording |
 | Other TCP services | proxy per service, see below | fake service that answers from the recording |
 | Outbound HTTP(S) | proxy set through environment variables | same proxy, answering from the recording |
 
@@ -49,7 +98,7 @@ To read HTTPS calls, replay creates a certificate authority when it starts. Its 
 
 ### Other services
 
-`--tcp redis=127.0.0.1:6379` records any service whose clients send a request and wait for the answer, without knowing its protocol. Pass its address to the app with `--set REDIS_PORT={redis_port}`. The bytes sent during a replay must be the same as in the recording. This is tested with Redis. It cannot work for services whose login or requests contain random values, such as MongoDB. Services with an HTTP API, such as Elasticsearch and S3, are covered as outbound calls.
+`--tcp memcached=127.0.0.1:11211` records any service whose clients send a request and wait for the answer, without knowing its protocol. Pass its address to the app with `--set MEMCACHED_PORT={memcached_port}`. The bytes sent during a replay must be the same as in the recording. It cannot work for services whose login or requests contain random values. Logins are stored as they are sent, so prefer the flags above where one exists. Services with an HTTP API, such as Elasticsearch and S3, are covered as outbound calls.
 
 ### Matching
 
@@ -75,19 +124,25 @@ Masking is a best effort, so **treat recordings as confidential anyway**. Plain 
 - Copies of the app do not share memory. In-process caches and WebSocket rooms behave as they do behind a load balancer.
 - An app that calls its own public address during a request needs a free worker for it, and deadlocks when there is none.
 - Headers of outbound requests are not stored.
-- PostgreSQL connections between the app and replay, and between replay and the server, are not encrypted. Clients with `sslmode=require` and servers that insist on SSL are not supported, nor is replication.
+- The app must connect to replay without encryption, so clients that insist on TLS (`sslmode=require`) are not supported. Some MySQL clients refuse to log in to MySQL 8 that way unless told to fetch the server's key: set `allowPublicKeyRetrieval` (Node.js, Java, C#). Ruby's mysql2 0.5.5 cannot. Npgsql (C#) cannot log in with a SCRAM password when the server is reached with `tls://`.
+- PostgreSQL replication is not supported.
 - PostgreSQL does not say which column a result came from, only its name in the result. `--mask` therefore takes `column`, not `table.column`, and a renamed column (`SELECT password AS p`) is only masked if its new name or its content gives it away. Results of `COPY ... TO STDOUT` cannot be masked, so such requests are only recorded with `--no-mask`. The data of `COPY ... FROM STDIN` is neither stored nor compared.
-- MongoDB is not supported yet. Local files, such as PHP session files, the clock and random values are not recorded either.
-- Outbound calls are only captured if the HTTP client honors proxy variables. PHP streams (`file_get_contents`) and Java do not. Node.js needs a version that supports `NODE_USE_ENV_PROXY`. Go on Windows does not trust the generated certificate, and Go never proxies calls to localhost.
+- Redis Cluster and Sentinel are not supported, and messages from subscriptions are not recorded. In the results of a Redis transaction, personal data is only masked if its content gives it away.
+- MongoDB: only one server is used, with neither failover nor reads from secondaries. Change streams are not supported.
+- Local files, such as PHP session files, the clock and random values are not recorded.
+- Outbound calls are only captured if the HTTP client honors proxy variables. PHP streams (`file_get_contents`) do not. For Java, replay sets `JAVA_TOOL_OPTIONS`, which covers `java.net.http` and `HttpURLConnection`. Node.js needs a version that supports `NODE_USE_ENV_PROXY`. Go and .NET on Windows do not trust the generated certificate, and Go never proxies calls to localhost.
 - **Anything else the app sends during a replay is real.** That includes SMTP, raw sockets and the uncaptured clients above. For PHP, `mail()` and URL streams are disabled.
-- MySQL servers that require SSL, `LOAD DATA LOCAL` and WebSockets are not supported.
+- `LOAD DATA LOCAL` and WebSockets are not supported.
 
 ## Tests
 
 ```sh
-(cd e2e/app/node && npm install)
+(cd e2e/app/node && npm ci)
+(cd e2e/cloudflare && npm ci)
+(cd e2e/app/java && mvn dependency:copy-dependencies -DoutputDirectory=lib)
+(cd e2e/app/csharp && dotnet build -o out)
 pip install -r e2e/app/python/requirements.txt
 REPLAY_MYSQL_BIN=/path/to/mysql/bin REPLAY_POSTGRES_BIN=/path/to/postgresql/bin go test ./...
 ```
 
-The tests start their own database servers in a temporary directory. Tests whose server is not configured are skipped. `REPLAY_REDIS_SERVER` names the Redis server program; without it, a small imitation is used. `REPLAY_PYTHON` selects another Python interpreter.
+The tests start MariaDB, PostgreSQL and Redis themselves, in a temporary directory. MySQL 8 and MongoDB have to be running; see [the workflow](.github/workflows/test.yml) for how, and for all variables. Whatever is not installed or configured is skipped.

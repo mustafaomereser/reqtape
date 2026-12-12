@@ -4,6 +4,7 @@ package pgwire
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"fmt"
 	"io"
@@ -174,4 +175,26 @@ func appendValue(out, v []byte) []byte {
 func Setting(m Message) (name, value string) {
 	r := &reader{b: m.Body()}
 	return r.string(), r.string()
+}
+
+// WantTLS is the message that asks a server to switch to TLS.
+func WantTLS() []byte {
+	return binary.BigEndian.AppendUint32(binary.BigEndian.AppendUint32(nil, 8), SSLRequest)
+}
+
+// WithoutChannelBinding removes the login method that ties a password to the TLS
+// connection. The client has another connection than the server.
+func WithoutChannelBinding(m Message) Message {
+	if m.Type() != Authentication || len(m) < 5 || binary.BigEndian.Uint32(m[1:]) != 10 {
+		return m
+	}
+	return bytes.Replace(m, []byte("SCRAM-SHA-256-PLUS\x00"), nil, 1)
+}
+
+// WriteTag returns the completion tag of a write that changed one row.
+func WriteTag(keyword string) string {
+	if keyword == "INSERT" {
+		return "INSERT 0 1"
+	}
+	return keyword + " 1"
 }

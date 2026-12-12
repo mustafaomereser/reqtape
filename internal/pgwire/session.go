@@ -4,11 +4,12 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	"replay/internal/quote"
 )
 
 // Stmt is a prepared statement.
@@ -184,20 +185,9 @@ func spellTime(oid uint32, v []byte) string {
 	return string(v)
 }
 
-var quoted = regexp.MustCompile(`"(?:[^"\\]|\\.)*"`)
-
 // MapArgs rewrites the parameters in the output of Args.
 func MapArgs(args []byte, f func([]byte) []byte) ([]byte, error) {
-	var err error
-	out := quoted.ReplaceAllFunc(args, func(q []byte) []byte {
-		s, e := strconv.Unquote(string(q))
-		if e != nil {
-			err = e
-			return q
-		}
-		return strconv.AppendQuote(nil, string(f([]byte(s))))
-	})
-	return out, err
+	return quote.Map(args, func(_ int, v []byte) []byte { return f(v) })
 }
 
 // Fields returns the description of the portal's result, if the statement was

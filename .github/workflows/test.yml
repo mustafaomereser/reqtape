@@ -5,7 +5,7 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-go@v5
@@ -17,7 +17,7 @@ jobs:
       - name: Install databases and sample app dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq mariadb-server postgresql redis-server php-cli php-mysql php-pgsql php-redis php-curl
+          sudo apt-get install -yq mariadb-server postgresql redis-server php-cli php-mysql php-pgsql php-redis php-mongodb php-curl ruby ruby-mysql2 ruby-pg
           sudo systemctl stop mariadb || true
           # Ubuntu confines the packaged server to its own data directory.
           sudo aa-remove-unknown || true
@@ -26,10 +26,32 @@ jobs:
           ln -s /usr/sbin/mysqld "$RUNNER_TEMP/mysql/mysqld"
           ln -s "$(pg_config --bindir 2>/dev/null || ls -d /usr/lib/postgresql/*/bin | tail -1)" "$RUNNER_TEMP/postgres"
           (cd e2e/app/node && npm ci)
+          (cd e2e/cloudflare && npm ci)
+          (cd e2e/app/java && mvn -q dependency:copy-dependencies -DoutputDirectory=lib)
+          (cd e2e/app/csharp && dotnet build -v q -o out)
           pip install -r e2e/app/python/requirements.txt
+      - name: Start MongoDB
+        run: |
+          docker run -d --name rs -p 27017:27017 mongo:8 --replSet rs0
+          docker run -d -p 27019:27017 -e MONGO_INITDB_ROOT_USERNAME=root -e MONGO_INITDB_ROOT_PASSWORD=mongo-hunter2 mongo:8
+          for i in $(seq 30); do
+            docker exec rs mongosh --quiet --eval 'try { rs.initiate() } catch {}; if (!db.hello().isWritablePrimary) quit(1)' && break
+            sleep 1
+          done
+      - name: Start MySQL 8
+        run: |
+          docker run -d --name mysql8 -p 3308:3306 -e MYSQL_ROOT_PASSWORD=mysql-hunter2 mysql:8
+          for i in $(seq 60); do
+            docker exec mysql8 mysql -h127.0.0.1 -uroot -pmysql-hunter2 -e 'SELECT 1' 2>/dev/null && break
+            sleep 1
+          done
+          docker exec -i mysql8 mysql -h127.0.0.1 -uroot -pmysql-hunter2 --default-character-set=utf8mb4 --max-allowed-packet=64M < e2e/app/mysql.sql
       - run: go vet ./...
-      - run: go test -race -timeout 5m -v ./...
+      - run: go test -race -timeout 12m -v ./...
         env:
           REPLAY_MYSQL_BIN: ${{ runner.temp }}/mysql
           REPLAY_POSTGRES_BIN: ${{ runner.temp }}/postgres
           REPLAY_REDIS_SERVER: /usr/bin/redis-server
+          REPLAY_MYSQL8: 127.0.0.1:3308
+          REPLAY_MONGO: 127.0.0.1:27017
+          REPLAY_MONGO_LOGIN: 127.0.0.1:27019

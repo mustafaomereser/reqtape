@@ -6,7 +6,9 @@ import (
 	"strings"
 	"sync"
 
+	"replay/internal/mongowire"
 	"replay/internal/pgwire"
+	"replay/internal/resp"
 	"replay/internal/wire"
 )
 
@@ -77,22 +79,18 @@ func (m *Matcher) Next(c wire.Command) (*Event, Kind) {
 			return e, Exact
 		}
 	}
-	if e := m.take(c, func(b []byte) []byte { return b }, false); e != nil {
+	if e := m.take(c, func(b []byte) []byte { return b }, func(args []byte, _ int) []byte { return args }); e != nil {
 		return e, Exact
 	}
-	if e := m.take(c, maskTime, false); e != nil {
+	if e := m.take(c, maskTime, maskArgTimes(c.Op)); e != nil {
 		return e, TimeOnly
 	}
-	if isWrite(c.Query) {
-		values := maskValues
-		if IsPostgres(c.Op) {
-			values = maskPostgresValues
-		}
-		if e := m.take(c, values, true); e != nil {
+	if isWrite(c) {
+		if e := m.take(c, shapeOf(c.Op), nil); e != nil {
 			return e, Shape
 		}
-		if returning.Match(c.Query) {
-			return nil, Missing // the answer would need data
+		if needsData(c) {
+			return nil, Missing
 		}
 		return nil, Assumed
 	}
@@ -105,13 +103,15 @@ func (m *Matcher) Next(c wire.Command) (*Event, Kind) {
 	return nil, Missing
 }
 
-func (m *Matcher) take(c wire.Command, f func([]byte) []byte, ignoreArgs bool) *Event {
-	q, a := f(c.Query), f(c.Args)
+// take uses the first event that is equal after query and args were applied to both
+// sides. Without args, the arguments are not compared.
+func (m *Matcher) take(c wire.Command, query func([]byte) []byte, args func([]byte, int) []byte) *Event {
+	q := query(c.Query)
 	for i, e := range m.events {
-		if m.used[i] || e.Op != c.Op || !bytes.Equal(f(e.Query), q) {
+		if m.used[i] || e.Op != c.Op || !bytes.Equal(query(e.Query), q) {
 			continue
 		}
-		if !ignoreArgs && (!bytes.Equal(f(e.Args), a) || !bytes.Equal(e.Long, c.Long)) {
+		if args != nil && (!bytes.Equal(args(e.Args, e.Params), args(c.Args, c.Params)) || !bytes.Equal(e.Long, c.Long)) {
 			continue
 		}
 		m.used[i] = true
@@ -127,7 +127,7 @@ func (m *Matcher) Remaining() []*Event {
 	var out []*Event
 	for i, e := range m.events {
 		c := wire.Command{Op: e.Op, Query: e.Query}
-		if !m.used[i] && c.Runs() && !(IsPostgres(e.Op) && isNeutral(c)) {
+		if !m.used[i] && c.Runs() && !(e.Op >= 0x40 && isNeutral(c)) {
 			out = append(out, e)
 		}
 	}
@@ -145,10 +145,20 @@ var (
 	returning       = regexp.MustCompile(`(?i)\bRETURNING\b`)
 )
 
-// IsPostgres tells the operations of the two databases apart.
-func IsPostgres(op byte) bool { return op >= 0x40 }
+// IsPostgres tells the operations of the databases apart.
+func IsPostgres(op byte) bool { return op >= 0x40 && op < 0x80 }
 
 func maskPostgresValues(b []byte) []byte { return postgresPattern.ReplaceAll(b, []byte("?")) }
+
+// maskArgTimes also covers dates that MySQL clients send in binary form.
+func maskArgTimes(op byte) func([]byte, int) []byte {
+	return func(args []byte, params int) []byte {
+		if op == wire.ComStmtExecute {
+			args = wire.WithoutTimes(args, params)
+		}
+		return maskTime(args)
+	}
+}
 
 func maskTime(b []byte) []byte   { return timePattern.ReplaceAll(b, []byte("<t>")) }
 func maskValues(b []byte) []byte { return valuePattern.ReplaceAll(b, []byte("?")) }
@@ -170,12 +180,61 @@ func Keyword(q []byte) string {
 	return strings.ToUpper(f[0])
 }
 
-func isWrite(q []byte) bool {
-	switch Keyword(q) {
+func isWrite(c wire.Command) bool {
+	switch c.Op {
+	case mongowire.Op:
+		switch name, _, _ := strings.Cut(MongoTarget(c.Query), " "); name {
+		case "insert", "update", "delete", "findAndModify":
+			return true
+		}
+		return false
+	case resp.Op:
+		name := Keyword(c.Query)
+		return resp.Assumed(name) != nil || name == "EVAL" || name == "EVALSHA" || name == "FCALL"
+	}
+	switch Keyword(c.Query) {
 	case "INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE":
 		return true
 	}
 	return false
+}
+
+// CanAssume reports writes that can be answered without running them.
+func CanAssume(c wire.Command) bool { return isWrite(c) && !needsData(c) }
+
+// needsData reports writes whose answer cannot be made up.
+func needsData(c wire.Command) bool {
+	if c.Op == mongowire.Op {
+		return strings.HasPrefix(MongoTarget(c.Query), "findAndModify ")
+	}
+	if c.Op == resp.Op {
+		return resp.Assumed(Keyword(c.Query)) == nil
+	}
+	return returning.Match(c.Query)
+}
+
+var mongoTarget = regexp.MustCompile(`^\{"([^"\\]*)":(?:"((?:[^"\\]|\\.)*)")?`)
+
+// MongoTarget returns the command and its collection, such as "find users".
+func MongoTarget(q []byte) string {
+	m := mongoTarget.FindSubmatch(q)
+	if m == nil {
+		return ""
+	}
+	return string(m[1]) + " " + string(m[2])
+}
+
+// shapeOf returns the function that removes the values from a write.
+func shapeOf(op byte) func([]byte) []byte {
+	switch {
+	case op == mongowire.Op:
+		return func(q []byte) []byte { return []byte(MongoTarget(q)) }
+	case op == resp.Op:
+		return resp.Shape
+	case IsPostgres(op):
+		return maskPostgresValues
+	}
+	return maskValues
 }
 
 // isNeutral reports connection and transaction commands that return no data and
@@ -194,6 +253,18 @@ func isNeutral(c wire.Command) bool {
 		case "", "SET", "RESET", "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE",
 			"DISCARD", "DEALLOCATE", "CLOSE", "LISTEN", "UNLISTEN":
 			return true
+		}
+	case mongowire.Op:
+		switch name, _, _ := strings.Cut(MongoTarget(c.Query), " "); name {
+		case "ping", "endSessions", "killCursors", "commitTransaction", "abortTransaction", "refreshSessions":
+			return true
+		}
+	case resp.Op:
+		switch name := Keyword(c.Query); name {
+		case "MULTI", "EXEC", "DISCARD", "WATCH", "UNWATCH":
+			return true
+		default:
+			return resp.Setup(name)
 		}
 	}
 	return false

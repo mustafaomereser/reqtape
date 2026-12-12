@@ -11,7 +11,9 @@ import (
 	"slices"
 	"strings"
 
+	"replay/internal/mongowire"
 	"replay/internal/pgwire"
+	"replay/internal/resp"
 	"replay/internal/tape"
 	"replay/internal/wire"
 )
@@ -187,6 +189,20 @@ func events(list []*tape.Event, f fieldFunc) ([]*tape.Event, error) {
 	out := make([]*tape.Event, len(list))
 	for i, e := range list {
 		n := *e
+		if e.Op == mongowire.Op {
+			if err := mongo(&n, f); err != nil {
+				return nil, err
+			}
+			out[i] = &n
+			continue
+		}
+		if e.Op == resp.Op {
+			if err := redis(&n, f); err != nil {
+				return nil, err
+			}
+			out[i] = &n
+			continue
+		}
 		if tape.IsPostgres(e.Op) {
 			if err := postgres(&n, f); err != nil {
 				return nil, err
@@ -217,6 +233,40 @@ func events(list []*tape.Event, f fieldFunc) ([]*tape.Event, error) {
 		out[i] = &n
 	}
 	return out, nil
+}
+
+func mongo(e *tape.Event, f fieldFunc) (err error) {
+	// The collection is the value of the first field: {"find":"users",...}
+	_, table, _ := strings.Cut(tape.MongoTarget(e.Query), " ")
+	value := func(name string, v []byte) []byte { return f(table, name, v) }
+	var ok bool
+	if e.Query, ok = jsonValues(e.Query, value); !ok {
+		return fmt.Errorf("cannot decode a MongoDB command")
+	}
+	e.SQL = string(e.Query)
+	e.Response = slices.Clone(e.Response)
+	for i, doc := range e.Response {
+		if e.Response[i], err = mongowire.Map(doc, value); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func redis(e *tape.Event, f fieldFunc) (err error) {
+	value := func(field string, v []byte) []byte { return cell("", field, v, f) }
+	command := e.Query
+	if e.Query, err = resp.MapCommand(command, value); err != nil {
+		return err
+	}
+	e.SQL = string(e.Query)
+	e.Response = slices.Clone(e.Response)
+	for i, b := range e.Response {
+		if e.Response[i], err = resp.MapReply(command, b, value); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func postgres(e *tape.Event, f fieldFunc) (err error) {

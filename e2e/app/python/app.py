@@ -2,15 +2,18 @@
 import json
 import os
 import sys
+import time
+from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from urllib.parse import parse_qs, urlparse
 from urllib.request import Request, urlopen
 
+import pymongo
 import pymysql
 import redis
 
 fixed = os.environ.get("DEMO_MODE") == "fixed"
-db = pymysql.connect(host="127.0.0.1", port=int(os.environ["DB_PORT"]), user="root", database="demo", autocommit=True)
+db = pymysql.connect(host="127.0.0.1", port=int(os.environ["DB_PORT"]), user="root", password=os.environ.get("DB_PASSWORD", ""), database="demo", autocommit=True)
 with db.cursor() as c:
     c.execute("SELECT VERSION()")
 
@@ -25,12 +28,28 @@ def order(id):
 
 
 # Connects on first use and keeps the connection.
-redis_client = redis.Redis.from_url("redis://" + os.environ.get("STORE", "127.0.0.1"), decode_responses=True)
+redis_client = redis.Redis.from_url("redis://:redis-hunter2@" + os.environ.get("STORE", "127.0.0.1"), decode_responses=True)
 
 
 def store(key):
+    redis_client.hset("user", mapping={"email": "ada@example.com", "seen": time.time()})
+    redis_client.pipeline().incr("visits").hgetall("user").execute()
+    if not redis_client.hgetall("user")["email"]:
+        raise ValueError("no email")
     value = redis_client.get(key)
     return (value or "default").upper() if fixed else value.upper()
+
+
+mongo = pymongo.MongoClient(os.environ["MONGO"]).demo if "MONGO" in os.environ else None
+
+
+def doc(id):
+    mongo.customers.update_one({"_id": "ada"}, {"$set": {"email": "ada@example.com", "at": datetime.now(timezone.utc)}}, upsert=True)
+    mongo.views.insert_one({"by": "ada@example.com", "at": datetime.now(timezone.utc)})
+    if not list(mongo.customers.find({"at": {"$lte": datetime.now(timezone.utc)}})):
+        raise ValueError("no customers")
+    order = mongo.orders.find_one({"_id": id})
+    return (order["name"] if order else "deleted").upper() if fixed else order["name"].upper()
 
 
 def pay():
@@ -47,6 +66,8 @@ class Handler(BaseHTTPRequestHandler):
             q = parse_qs(url.query)
             if url.path == "/pay":
                 result = pay()
+            elif url.path == "/doc":
+                result = doc(q["id"][0])
             elif url.path == "/store":
                 result = store(q["key"][0])
             else:

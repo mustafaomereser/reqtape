@@ -4,11 +4,13 @@ import (
 	"encoding/binary"
 	"slices"
 
+	"replay/internal/mongowire"
 	"replay/internal/pgwire"
+	"replay/internal/resp"
 )
 
 // Command is a client command without its connection-specific statement ID. Op is
-// a MySQL command or a PostgreSQL message type.
+// a MySQL command, a PostgreSQL message type or the constant of another database.
 type Command struct {
 	Op     byte
 	Query  []byte // SQL; for statement commands, the prepared SQL
@@ -21,7 +23,7 @@ type Command struct {
 // Runs reports whether the command executes SQL.
 func (c Command) Runs() bool {
 	switch c.Op {
-	case ComQuery, ComStmtExecute, pgwire.Query, pgwire.Execute:
+	case ComQuery, ComStmtExecute, pgwire.Query, pgwire.Execute, resp.Op, mongowire.Op:
 		return true
 	}
 	return false

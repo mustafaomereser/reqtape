@@ -226,10 +226,8 @@ func (c *pgConn) find(cmd wire.Command) []pgwire.Message {
 
 func (c *pgConn) tag(keyword string) string {
 	switch keyword {
-	case "INSERT":
-		return "INSERT 0 1"
-	case "UPDATE", "DELETE", "MERGE":
-		return keyword + " 1"
+	case "INSERT", "UPDATE", "DELETE", "MERGE":
+		return pgwire.WriteTag(keyword)
 	case "START":
 		return "START TRANSACTION"
 	case "COMMIT", "END":

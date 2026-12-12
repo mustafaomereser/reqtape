@@ -143,6 +143,33 @@ func MapParams(args []byte, n int, f func([]byte) []byte) ([]byte, error) {
 	return out, nil
 }
 
+// WithoutTimes empties the dates among the n parameters of an execution. Arguments
+// it cannot decode are returned as they are.
+func WithoutTimes(args []byte, n int) []byte {
+	flag := 5 + (n+7)/8
+	values := flag + 1 + 2*n
+	if n == 0 || len(args) < values || args[flag] != 1 {
+		return args
+	}
+	same := func(b []byte) []byte { return b }
+	bitmap, types := args[5:], args[flag+1:]
+	out, rest := append([]byte(nil), args[:values]...), args[values:]
+	for i := range n {
+		if bitmap[i/8]&(1<<(i%8)) != 0 {
+			continue
+		}
+		start, ok := len(out), false
+		if out, rest, ok = mapBinary(out, rest, types[2*i], same); !ok {
+			return args
+		}
+		switch types[2*i] {
+		case 0x07, 0x0a, 0x0c: // TIMESTAMP, DATE, DATETIME
+			out = append(out[:start], 0)
+		}
+	}
+	return append(out, rest...)
+}
+
 func mapParams(args []byte, n, values int, f func([]byte) []byte) ([]byte, bool) {
 	bitmap, types := args[5:], args[values-2*n:]
 	out, rest := append([]byte(nil), args[:values]...), args[values:]

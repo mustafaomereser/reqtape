@@ -22,7 +22,6 @@ import (
 	"time"
 
 	"replay/internal/appenv"
-	"replay/internal/mask"
 	"replay/internal/outbound"
 	"replay/internal/player"
 	"replay/internal/proc"
@@ -36,14 +35,21 @@ const usage = `Usage:
   replay list   [--dir .replay]          list recordings
   replay run    [flags] <id> [-- cmd]    replay a recording; cmd starts the app
 
+For sites behind Cloudflare whose hosting cannot run replay:
+  replay cloudflare init --route "example.com/*"   create a Worker that captures failing requests
+  replay fetch     [--dir .replay]                 download and list captured requests
+  replay reproduce [flags] <capture> -- cmd        run one against the real databases, read-only,
+                                                   and record it for replay run
+
 In cmd and --set, {app}, {app_port}, {mysql} and {mysql_port} are replaced with
-the addresses the app has to use. --pg adds {postgres} and {postgres_port}, and
---tcp NAME=... adds {NAME} and {NAME_port}.
+the addresses the app has to use. --pg adds {postgres} and {postgres_port},
+--redis and --mongo work the same way, and --tcp NAME=... adds {NAME} and {NAME_port}.
 
 Run "replay <command> -h" for flags.
 
 Exit codes of run: 0 fixed or same, 1 still failing or different,
-2 could not run, 3 recording is incomplete
+2 could not run, 3 recording is incomplete. reproduce exits with 1 when the
+request did not fail the same way.
 `
 
 func main() {
@@ -62,6 +68,12 @@ func main() {
 		err = list(os.Args[2:])
 	case "run":
 		code, err = run(os.Args[2:])
+	case "cloudflare":
+		err = cloudflare(os.Args[2:])
+	case "fetch":
+		err = fetch(os.Args[2:])
+	case "reproduce":
+		code, err = reproduce(os.Args[2:])
 	default:
 		fmt.Fprint(os.Stderr, usage)
 		os.Exit(2)
@@ -74,8 +86,9 @@ func main() {
 }
 
 type common struct {
-	dir, app, dbListen, pgListen, outListen *string
-	set                                     *settings
+	dir, app, outListen *string
+	listen              map[string]*string // by database
+	set                 *settings
 }
 
 // settings collects repeated --set KEY=VALUE flags.
@@ -113,7 +126,7 @@ func services(list []string) (map[string]string, error) {
 		if _, _, err := net.SplitHostPort(addr); err != nil {
 			return nil, fmt.Errorf("--tcp %s: %w", v, err)
 		}
-		if name == "" || name == "app" || name == "mysql" || name == "postgres" || out[name] != "" {
+		if name == "" || name == "app" || out[name] != "" {
 			return nil, fmt.Errorf("--tcp %s: the name is taken", v)
 		}
 		out[name] = addr
@@ -136,11 +149,15 @@ func commonFlags(fs *flag.FlagSet) common {
 	set := &settings{}
 	fs.Var(set, "set", "environment variable for the started app, as KEY=VALUE; repeatable")
 	return common{
-		set:       set,
-		dir:       fs.String("dir", ".replay", "recording directory"),
-		app:       fs.String("app", "127.0.0.1:8000", "address of the app"),
-		dbListen:  fs.String("db-listen", "127.0.0.1:3307", "MySQL address the app connects to"),
-		pgListen:  fs.String("pg-listen", "127.0.0.1:5433", "PostgreSQL address the app connects to"),
+		set: set,
+		dir: fs.String("dir", ".replay", "recording directory"),
+		app: fs.String("app", "127.0.0.1:8000", "address of the app"),
+		listen: map[string]*string{
+			"mysql":    fs.String("db-listen", "127.0.0.1:3307", "MySQL address the app connects to"),
+			"postgres": fs.String("pg-listen", "127.0.0.1:5433", "PostgreSQL address the app connects to"),
+			"redis":    fs.String("redis-listen", "127.0.0.1:6380", "Redis address the app connects to"),
+			"mongo":    fs.String("mongo-listen", "127.0.0.1:27018", "MongoDB address the app connects to"),
+		},
 		outListen: fs.String("out-listen", "127.0.0.1:3128", "proxy address for the app's outbound HTTP calls"),
 	}
 }
@@ -148,27 +165,17 @@ func commonFlags(fs *flag.FlagSet) common {
 func record(args []string) error {
 	fs := flag.NewFlagSet("record", flag.ExitOnError)
 	c := commonFlags(fs)
+	rf := recordFlags(fs)
 	listen := fs.String("listen", "127.0.0.1:8080", "address that receives HTTP requests")
-	db := fs.String("db", "127.0.0.1:3306", "address of the real MySQL server")
-	pg := fs.String("pg", "", "address of the real PostgreSQL server, e.g. 127.0.0.1:5432")
-	upstreamCA := fs.String("upstream-ca", "", "PEM file with extra CAs to trust for outbound calls")
 	all := fs.Bool("all", false, "keep every request, not only 5xx responses")
-	noMask := fs.Bool("no-mask", false, "store passwords, tokens and personal data as they are")
-	maskFields := fs.String("mask", "", "more fields to mask, comma separated: name or table.column, * allowed")
-	keepFields := fs.String("keep", "", "fields not to mask by name, comma separated")
-	tcp := &settings{}
-	fs.Var(tcp, "tcp", "another service to record, as NAME=HOST:PORT, e.g. redis=127.0.0.1:6379; repeatable, needs cmd")
+	readOnly := fs.Bool("read-only", false, "do not let the app change anything in the databases or through outbound calls")
 	workers := fs.Int("workers", 4, "copies of the app to run, each handling one request at a time; needs cmd")
 	fs.Parse(args)
 	command := commandArgs(fs.Args())
 	if *workers < 1 {
 		return errors.New("--workers must be at least 1")
 	}
-	others, err := services(*tcp)
-	if err != nil {
-		return err
-	}
-	if len(others) > 0 && len(command) == 0 {
+	if len(*rf.tcp) > 0 && len(command) == 0 {
 		return errors.New("--tcp needs a command that starts the app")
 	}
 
@@ -177,70 +184,41 @@ func record(args []string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
-	transport, err := upstream(*upstreamCA, *c.outListen)
+	k, err := rf.kit(c, *c.dir, *readOnly)
 	if err != nil {
-		return err
-	}
-	ca, err := outbound.NewCA()
-	if err != nil {
-		return err
-	}
-	if err := tape.Init(*c.dir); err != nil {
-		return err
-	}
-	if err := appenv.Write(*c.dir, ca.PEM, false); err != nil {
 		return err
 	}
 	newRecorder := func() *recorder.Recorder {
-		r := &recorder.Recorder{Dir: *c.dir, DB: *db, Postgres: *pg, KeepAll: *all, Services: slices.Sorted(maps.Keys(others))}
-		if !*noMask {
-			r.Mask = func(t *tape.Tape) (*tape.Tape, error) {
-				return mask.Tape(t, commaList(*maskFields), commaList(*keepFields))
-			}
-		}
+		r := k.recorder()
+		r.KeepAll = *all
 		return r
 	}
-	errc := make(chan error, 1)
-	// serve runs the proxies that belong to one recorder.
-	serve := func(r *recorder.Recorder, dbl, pgl, outl net.Listener) {
-		go func() { errc <- r.ServeDB(dbl) }()
-		if pgl != nil {
-			go func() { errc <- r.ServePostgres(pgl) }()
-		}
-		go func() { errc <- (&outbound.Proxy{CA: ca, Handler: r.Outbound(transport)}).Serve(outl) }()
-	}
-
 	l, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err
 	}
 	var handler http.Handler
 	if len(command) == 0 {
-		dbl, err := net.Listen("tcp", *c.dbListen)
-		if err != nil {
-			return err
-		}
 		outl, err := net.Listen("tcp", *c.outListen)
 		if err != nil {
 			return err
 		}
-		var pgl net.Listener
-		if *pg != "" {
-			if pgl, err = net.Listen("tcp", *c.pgListen); err != nil {
-				return err
-			}
-			fmt.Printf("Postgres  %s -> %s\n", *c.pgListen, *pg)
-		}
 		r := newRecorder()
-		serve(r, dbl, pgl, outl)
+		addrs, err := k.serve(r, outl, func(name string) string { return *c.listen[name] })
+		if err != nil {
+			return err
+		}
 		handler = r.Handler(&url.URL{Scheme: "http", Host: *c.app})
-		fmt.Printf("HTTP      %s -> %s\nMySQL     %s -> %s\nOutbound  %s\n\nStart the app after this, with the variables from \"replay env\".\n\n",
-			*listen, *c.app, *c.dbListen, *db, *c.outListen)
+		fmt.Printf("%-9s %s -> %s\n", "http", *listen, *c.app)
+		for _, name := range slices.Sorted(maps.Keys(addrs)) {
+			fmt.Printf("%-9s %s\n", name, addrs[name])
+		}
+		fmt.Printf("%-9s %s\n\nStart the app after this, with the variables from \"replay env\".\n\n", "outbound", *c.outListen)
 	} else {
 		list := make([]*proc.Worker, *workers)
 		for i := range list {
 			r := newRecorder()
-			if list[i], err = worker(ctx, r, serve, others, *c.dir, command, *c.set); err != nil {
+			if list[i], err = k.worker(ctx, r, command, *c.set); err != nil {
 				return err
 			}
 		}
@@ -254,10 +232,10 @@ func record(args []string) error {
 	}
 	go func() {
 		s := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
-		errc <- s.Serve(l)
+		k.errc <- s.Serve(l)
 	}()
 	select {
-	case err := <-errc:
+	case err := <-k.errc:
 		return err
 	case <-ctx.Done():
 		return nil
@@ -265,11 +243,7 @@ func record(args []string) error {
 }
 
 // worker prepares one copy of the app on its own free ports.
-func worker(ctx context.Context, r *recorder.Recorder, serve func(r *recorder.Recorder, mysql, postgres, outbound net.Listener), others map[string]string, dir string, command, set []string) (*proc.Worker, error) {
-	dbl, err := net.Listen("tcp", "127.0.0.1:0")
-	if err != nil {
-		return nil, err
-	}
+func (k *kit) worker(ctx context.Context, r *recorder.Recorder, command, set []string) (*proc.Worker, error) {
 	outl, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
@@ -280,15 +254,12 @@ func worker(ctx context.Context, r *recorder.Recorder, serve func(r *recorder.Re
 		return nil, err
 	}
 	app := appl.Addr().String()
-	addrs := map[string]string{"app": app, "mysql": dbl.Addr().String()}
-	var pgl net.Listener
-	if r.Postgres != "" {
-		if pgl, err = net.Listen("tcp", "127.0.0.1:0"); err != nil {
-			return nil, err
-		}
-		addrs["postgres"] = pgl.Addr().String()
+	addrs, err := k.serve(r, outl, func(string) string { return "127.0.0.1:0" })
+	if err != nil {
+		return nil, err
 	}
-	for name, upstream := range others {
+	addrs["app"] = app
+	for name, upstream := range k.others {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
 			return nil, err
@@ -296,11 +267,10 @@ func worker(ctx context.Context, r *recorder.Recorder, serve func(r *recorder.Re
 		addrs[name] = l.Addr().String()
 		go r.ServeTCP(l, name, upstream)
 	}
-	vars, err := appenv.Vars(dir, outl.Addr().String())
+	vars, err := appenv.Vars(k.envDir, outl.Addr().String())
 	if err != nil {
 		return nil, err
 	}
-	serve(r, dbl, pgl, outl)
 	env, args := append(vars, expand(set, addrs)...), expand(command, addrs)
 	return &proc.Worker{
 		Handler: r.Handler(&url.URL{Scheme: "http", Host: app}),
@@ -315,7 +285,7 @@ func worker(ctx context.Context, r *recorder.Recorder, serve func(r *recorder.Re
 
 // upstream is the transport for real outbound calls. It honors proxy variables
 // of replay's own environment.
-func upstream(caFile, self string) (*http.Transport, error) {
+func upstream(roots *x509.CertPool, self string) (*http.Transport, error) {
 	for _, scheme := range []string{"http", "https"} {
 		u, err := http.ProxyFromEnvironment(&http.Request{URL: &url.URL{Scheme: scheme, Host: "example.com"}})
 		if err == nil && u != nil && u.Host == self {
@@ -323,19 +293,8 @@ func upstream(caFile, self string) (*http.Transport, error) {
 		}
 	}
 	t := &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, DisableCompression: true, IdleConnTimeout: 90 * time.Second}
-	if caFile != "" {
-		b, err := os.ReadFile(caFile)
-		if err != nil {
-			return nil, err
-		}
-		pool, err := x509.SystemCertPool()
-		if err != nil {
-			return nil, err
-		}
-		if !pool.AppendCertsFromPEM(b) {
-			return nil, fmt.Errorf("no certificates in %s", caFile)
-		}
-		t.TLSClientConfig = &tls.Config{RootCAs: pool}
+	if roots != nil {
+		t.TLSClientConfig = &tls.Config{RootCAs: roots}
 	}
 	return t, nil
 }
@@ -382,22 +341,19 @@ func run(args []string) (int, error) {
 	if err != nil {
 		return 2, err
 	}
-	l, err := net.Listen("tcp", *c.dbListen)
-	if err != nil {
-		return 2, err
-	}
-	defer l.Close()
 	p := player.New(t)
-	go p.ServeDB(l)
-	addrs := map[string]string{"app": *c.app, "mysql": *c.dbListen}
-	if t.Postgres {
-		l, err := net.Listen("tcp", *c.pgListen)
+	addrs := map[string]string{"app": *c.app}
+	for _, name := range t.Databases {
+		if c.listen[name] == nil {
+			return 2, fmt.Errorf("the recording uses an unknown database: %s", name)
+		}
+		l, err := net.Listen("tcp", *c.listen[name])
 		if err != nil {
 			return 2, err
 		}
 		defer l.Close()
-		addrs["postgres"] = *c.pgListen
-		go p.ServePostgres(l)
+		addrs[name] = l.Addr().String()
+		go p.Serve(name, l)
 	}
 	for _, name := range t.Services {
 		l, err := net.Listen("tcp", "127.0.0.1:0")

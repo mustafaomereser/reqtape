@@ -137,6 +137,21 @@ func sameBody(was tape.Response, now []byte, encoding string) bool {
 	return json.Unmarshal(was.Body, &a) == nil && json.Unmarshal(now, &b) == nil && reflect.DeepEqual(a, b)
 }
 
+// Serve answers for one of the recorded databases.
+func (p *Player) Serve(database string, l net.Listener) error {
+	switch database {
+	case "mysql":
+		return p.ServeDB(l)
+	case "postgres":
+		return p.ServePostgres(l)
+	case "redis":
+		return p.ServeRedis(l)
+	case "mongo":
+		return p.ServeMongo(l)
+	}
+	return fmt.Errorf("unknown database %q", database)
+}
+
 // ServeDB is a MySQL server that answers from the recording.
 func (p *Player) ServeDB(l net.Listener) error {
 	for {
@@ -168,12 +183,13 @@ func (p *Player) serve(conn net.Conn) error {
 		wire.WritePacket(conn, hello.Seq+1, wire.Error("replay: "+err.Error()))
 		return err
 	}
-	if _, err := wire.WritePacket(conn, hello.Seq+1, wire.OK(0)); err != nil {
+	if _, err := wire.WritePacket(conn, hello.Seq+1, wire.OK(0, wire.StatusAutocommit)); err != nil {
 		return err
 	}
 
 	session := wire.NewSession()
 	var stmtID uint32
+	status := wire.StatusAutocommit
 	for {
 		in, err := wire.ReadPacket(r)
 		if err != nil || len(in.Payload) == 0 {
@@ -186,7 +202,12 @@ func (p *Player) serve(conn net.Conn) error {
 		if !wire.HasResponse(cmd.Op) {
 			continue
 		}
-		packets := p.answer(cmd)
+		packets, recorded := p.answer(cmd, status)
+		if recorded {
+			status = wire.Status(packets, status)
+		} else {
+			status = wire.StatusAfter(cmd.Query, status)
+		}
 		if cmd.Op == wire.ComStmtPrepare && len(packets[0]) >= 5 && packets[0][0] == 0 {
 			// Recorded IDs come from different connections and may collide.
 			stmtID++
@@ -222,6 +243,9 @@ func (p *Player) lookup(c wire.Command) (*tape.Event, tape.Kind) {
 		return e, kind
 	}
 	e, kind := p.matcher.Next(c)
+	if e != nil && e.Assumed {
+		kind = tape.Assumed
+	}
 	if !c.Runs() && kind != tape.Missing {
 		return e, kind
 	}
@@ -243,18 +267,19 @@ func (p *Player) lookup(c wire.Command) (*tape.Event, tape.Kind) {
 	return e, kind
 }
 
-func (p *Player) answer(c wire.Command) [][]byte {
+// answer also reports whether the answer was recorded.
+func (p *Player) answer(c wire.Command, status uint16) ([][]byte, bool) {
 	e, kind := p.lookup(c)
 	switch {
 	case e != nil:
-		return e.Response
+		return e.Response, true
 	case kind == tape.Missing:
-		return [][]byte{wire.Error("replay: query was not recorded: " + string(c.Query))}
+		return [][]byte{wire.Error("replay: query was not recorded: " + string(c.Query))}, false
 	case kind == tape.Assumed && c.Op == wire.ComStmtPrepare:
-		return wire.PrepareOK(tape.Params(c.Query))
+		return wire.PrepareOK(tape.Params(c.Query)), false
 	case kind == tape.Assumed:
-		return [][]byte{wire.OK(1)}
+		return [][]byte{wire.OK(1, status)}, false
 	default:
-		return [][]byte{wire.OK(0)}
+		return [][]byte{wire.OK(0, wire.StatusAfter(c.Query, status))}, false
 	}
 }

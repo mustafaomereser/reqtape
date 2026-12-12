@@ -1,0 +1,5 @@
+{
+  "private": true,
+  "type": "module",
+  "dependencies": { "miniflare": "^4", "wrangler": "^4" }
+}

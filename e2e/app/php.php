@@ -6,7 +6,7 @@ $mode = getenv('DEMO_MODE');
 
 function db(): PDO
 {
-    return new PDO('mysql:host=127.0.0.1;port=' . getenv('DB_PORT') . ';dbname=demo;charset=utf8mb4', 'root', '', [
+    return new PDO('mysql:host=127.0.0.1;port=' . getenv('DB_PORT') . ';dbname=demo;charset=utf8mb4', 'root', (string) getenv('DB_PASSWORD'), [
         PDO::ATTR_ERRMODE => PDO::ERRMODE_EXCEPTION,
         PDO::ATTR_EMULATE_PREPARES => false,
         PDO::ATTR_DEFAULT_FETCH_MODE => PDO::FETCH_ASSOC,
@@ -35,16 +35,34 @@ switch (parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH)) {
         echo 'ok';
         break;
     case '/list':
-        $db = new mysqli('127.0.0.1', 'root', '', 'demo', (int) getenv('DB_PORT'));
+        $db = new mysqli('127.0.0.1', 'root', (string) getenv('DB_PASSWORD'), 'demo', (int) getenv('DB_PORT'));
         $db->multi_query('SELECT id, note, LENGTH(big) n FROM orders; SELECT big FROM orders WHERE id = 1');
         $n = 0;
         do { foreach ($db->store_result() as $row) $n += strlen(json_encode($row)); } while ($db->more_results() && $db->next_result());
         echo $n;
         break;
+    case '/doc':
+        $manager = new MongoDB\Driver\Manager(getenv('MONGO'));
+        $now = new MongoDB\BSON\UTCDateTime();
+        $write = new MongoDB\Driver\BulkWrite();
+        $write->update(['_id' => 'ada'], ['$set' => ['email' => 'ada@example.com', 'at' => $now]], ['upsert' => true]);
+        $manager->executeBulkWrite('demo.customers', $write);
+        $write = new MongoDB\Driver\BulkWrite();
+        $write->insert(['by' => 'ada@example.com', 'at' => $now]);
+        $manager->executeBulkWrite('demo.views', $write);
+        $seen = $manager->executeQuery('demo.customers', new MongoDB\Driver\Query(['at' => ['$lte' => new MongoDB\BSON\UTCDateTime()]]))->toArray();
+        if (!$seen) throw new RuntimeException('no customers');
+        $doc = $manager->executeQuery('demo.orders', new MongoDB\Driver\Query(['_id' => $_GET['id']]))->toArray()[0] ?? null;
+        echo upper($mode === 'fixed' ? $doc->name ?? 'deleted' : $doc?->name);
+        break;
     case '/store':
         [$host, $port] = explode(':', getenv('STORE'));
         $redis = new Redis();
         $redis->connect($host, (int) $port);
+        $redis->auth('redis-hunter2');
+        $redis->hMSet('user', ['email' => 'ada@example.com', 'seen' => (string) time()]);
+        $redis->multi()->incr('visits')->hGetAll('user')->exec();
+        if ($redis->hGetAll('user')['email'] === '') throw new RuntimeException('no email');
         $value = $redis->get($_GET['key']);
         echo upper($mode === 'fixed' && $value === false ? 'default' : ($value === false ? null : $value));
         break;

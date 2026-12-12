@@ -10,10 +10,10 @@ import (
 	"net"
 	"slices"
 	"sync"
-	"time"
 
 	"replay/internal/pgwire"
 	"replay/internal/tape"
+	"replay/internal/wire"
 )
 
 // ServePostgres runs the PostgreSQL proxy.
@@ -34,7 +34,7 @@ func (r *Recorder) ServePostgres(l net.Listener) error {
 }
 
 func (r *Recorder) proxyPostgres(client net.Conn) error {
-	server, err := net.DialTimeout("tcp", r.Postgres, 10*time.Second)
+	server, err := r.dialPostgres()
 	if err != nil {
 		return err
 	}
@@ -51,6 +51,9 @@ func (r *Recorder) proxyPostgres(client net.Conn) error {
 				return err
 			}
 			continue
+		}
+		if r.ReadOnly && code != pgwire.CancelRequest {
+			raw = startupWith(raw, "default_transaction_read_only", "on")
 		}
 		if _, err := server.Write(raw); err != nil {
 			return err
@@ -82,6 +85,28 @@ func (r *Recorder) proxyPostgres(client net.Conn) error {
 	return err
 }
 
+func (r *Recorder) dialPostgres() (net.Conn, error) {
+	conn, err := r.Postgres.dial()
+	if err != nil || r.Postgres.tls == nil {
+		return conn, err
+	}
+	answer := make([]byte, 1)
+	if _, err = conn.Write(pgwire.WantTLS()); err == nil {
+		_, err = io.ReadFull(conn, answer)
+	}
+	if err == nil && answer[0] != 'S' {
+		err = errors.New("the PostgreSQL server does not offer TLS")
+	}
+	if err == nil {
+		var secured net.Conn
+		if secured, err = r.Postgres.secure(conn); err == nil {
+			return secured, nil
+		}
+	}
+	conn.Close()
+	return nil, err
+}
+
 // postgresAuth passes authentication through. None of it is recorded.
 func (r *Recorder) postgresAuth(cr, sr *bufio.Reader, client, server net.Conn) (bool, error) {
 	settings := map[string]string{}
@@ -90,7 +115,7 @@ func (r *Recorder) postgresAuth(cr, sr *bufio.Reader, client, server net.Conn) (
 		if err != nil {
 			return false, err
 		}
-		if err := pgwire.Write(client, m); err != nil {
+		if err := pgwire.Write(client, pgwire.WithoutChannelBinding(m)); err != nil {
 			return false, err
 		}
 		switch m.Type() {
@@ -147,6 +172,9 @@ type pgStep struct {
 	limit  int
 	answer []pgwire.Message
 	size   int
+	// With Recorder.ReadOnly, something harmless was sent instead and its answer
+	// is replaced with one of these.
+	assumed, refused bool
 }
 
 func (c *pgConn) forwardClient(from *bufio.Reader, server net.Conn) error {
@@ -156,7 +184,7 @@ func (c *pgConn) forwardClient(from *bufio.Reader, server net.Conn) error {
 		if err != nil {
 			return nil // clients may disconnect without saying so
 		}
-		if err := c.sent(m); err != nil {
+		if m, err = c.sent(m); err != nil {
 			return err
 		}
 		if err := pgwire.Write(w, m); err != nil {
@@ -170,7 +198,8 @@ func (c *pgConn) forwardClient(from *bufio.Reader, server net.Conn) error {
 	}
 }
 
-func (c *pgConn) sent(m pgwire.Message) error {
+// sent returns the message to pass on, which is usually m.
+func (c *pgConn) sent(m pgwire.Message) (pgwire.Message, error) {
 	s := &pgStep{kind: m.Type(), in: c.r.begin(), size: len(m)}
 	var err error
 	switch m.Type() {
@@ -191,21 +220,53 @@ func (c *pgConn) sent(m pgwire.Message) error {
 		c.mu.Lock()
 		c.copying = false
 		c.mu.Unlock()
-		return nil
+		return m, nil
 	case pgwire.CopyData, pgwire.Flush, pgwire.Quit:
-		return nil
+		return m, nil
 	default:
-		return fmt.Errorf("unsupported message %q", m.Type())
+		return nil, fmt.Errorf("unsupported message %q", m.Type())
 	}
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if c.r.ReadOnly {
+		m = s.harmless(m)
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if s.kind != pgwire.Sync || !c.copying {
 		c.queue = append(c.queue, s)
 	}
-	return nil
+	return m, nil
+}
+
+// harmless decides what the server gets to see with Recorder.ReadOnly. Whatever is
+// not recognized here is refused by the server.
+func (s *pgStep) harmless(m pgwire.Message) pgwire.Message {
+	switch m.Type() {
+	case pgwire.Query:
+		switch {
+		case unlocks.Match(s.query):
+			s.refused = true
+			return pgwire.New(pgwire.Query, []byte("SELECT refused_by_replay\x00")...)
+		case tape.CanAssume(wire.Command{Op: pgwire.Query, Query: s.query}):
+			s.assumed = true
+			return pgwire.New(pgwire.Query, 0) // answered with EmptyQuery
+		}
+		return readWrite.ReplaceAll(m, []byte("READ ONLY"))
+	case pgwire.Parse:
+		if unlocks.Match(s.stmt.Query) {
+			s.refused = true
+			return pgwire.New(pgwire.Parse, []byte("\x00SELECT refused_by_replay\x00\x00\x00")...)
+		}
+		return readWrite.ReplaceAll(m, []byte("READ ONLY"))
+	case pgwire.Execute:
+		if s.portal != nil && s.portal.Stmt != nil && tape.CanAssume(wire.Command{Op: pgwire.Execute, Query: s.portal.Stmt.Query}) {
+			s.assumed = true
+			return pgwire.New(pgwire.Close, []byte("Preplay does not exist\x00")...) // always succeeds
+		}
+	}
+	return m
 }
 
 func (c *pgConn) forwardServer(from *bufio.Reader, client net.Conn) error {
@@ -218,7 +279,7 @@ func (c *pgConn) forwardServer(from *bufio.Reader, client net.Conn) error {
 		}
 		// Recorded before the client sees it; otherwise the request could finish
 		// first and lose its last query.
-		if err := c.received(m); err != nil {
+		if m, err = c.received(m); err != nil {
 			return err
 		}
 		if err := pgwire.Write(w, m); err != nil {
@@ -232,9 +293,27 @@ func (c *pgConn) forwardServer(from *bufio.Reader, client net.Conn) error {
 	}
 }
 
-func (c *pgConn) received(m pgwire.Message) error {
+// received returns the message to pass on, which is usually m.
+func (c *pgConn) received(m pgwire.Message) (pgwire.Message, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	if len(c.queue) > 0 && !c.skipping {
+		switch s := c.queue[0]; {
+		case s.assumed && (m.Type() == pgwire.EmptyQuery || m.Type() == pgwire.CloseComplete):
+			query := s.query
+			if s.portal != nil {
+				query = s.portal.Stmt.Query
+			}
+			m = pgwire.New(pgwire.Complete, append([]byte(pgwire.WriteTag(tape.Keyword(query))), 0)...)
+		case s.refused && m.Type() == pgwire.ErrorResponse:
+			m = pgwire.Fail("25006", errReadOnly.Error())
+		}
+	}
+	return m, c.pair(m)
+}
+
+// pair finds out which step m answers.
+func (c *pgConn) pair(m pgwire.Message) error {
 	if m.Type() == pgwire.Notice || m.Type() == pgwire.Notification {
 		return nil
 	}
@@ -269,7 +348,7 @@ func (c *pgConn) received(m pgwire.Message) error {
 		pop()
 		switch s.kind {
 		case pgwire.Query:
-			c.add(s, &tape.Event{Op: pgwire.Query, Query: s.query, Response: raw(s.answer)})
+			c.add(s, &tape.Event{Op: pgwire.Query, Query: s.query, Response: raw(s.answer), Assumed: s.assumed})
 		case pgwire.Sync:
 		default:
 			return errors.New("unexpected end of a command")
@@ -343,7 +422,7 @@ func (c *pgConn) executed(s *pgStep) error {
 	if f := p.Fields(); f != nil && s.kind == pgwire.Execute {
 		answer = append([][]byte{f}, answer...)
 	}
-	c.add(s, &tape.Event{Op: pgwire.Execute, Query: p.Stmt.Query, Args: p.Args(s.limit), Response: answer})
+	c.add(s, &tape.Event{Op: pgwire.Execute, Query: p.Stmt.Query, Args: p.Args(s.limit), Response: answer, Assumed: s.assumed})
 	return nil
 }
 

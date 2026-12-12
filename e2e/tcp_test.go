@@ -2,6 +2,7 @@ package e2e
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"fmt"
 	"io"
@@ -36,7 +37,41 @@ func listen(t *testing.T) net.Listener {
 // store is a small in-memory server that speaks the Redis protocol.
 func store(l net.Listener) {
 	var mu sync.Mutex
-	data := map[string]string{}
+	data := map[string][]string{}
+	bulk := func(v []string) string {
+		out := ""
+		for _, s := range v {
+			out += fmt.Sprintf("$%d\r\n%s\r\n", len(s), s)
+		}
+		return out
+	}
+	run := func(args []string) string {
+		mu.Lock()
+		defer mu.Unlock()
+		switch strings.ToUpper(args[0]) {
+		case "AUTH":
+			return "+OK\r\n"
+		case "SET":
+			data[args[1]] = args[2:3]
+			return "+OK\r\n"
+		case "HSET", "HMSET":
+			data[args[1]] = args[2:]
+			if strings.EqualFold(args[0], "HSET") {
+				return ":1\r\n"
+			}
+			return "+OK\r\n"
+		case "INCR", "INCRBY":
+			return ":1\r\n"
+		case "HGETALL":
+			return fmt.Sprintf("*%d\r\n", len(data[args[1]])) + bulk(data[args[1]])
+		case "GET":
+			if v, ok := data[args[1]]; ok {
+				return bulk(v)
+			}
+			return "$-1\r\n"
+		}
+		return "-ERR unknown command\r\n"
+	}
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -45,26 +80,25 @@ func store(l net.Listener) {
 		go func() {
 			defer conn.Close()
 			r := bufio.NewReader(conn)
+			var queued []string
+			multi := false
 			for {
 				args, err := readCommand(r)
 				if err != nil {
 					return
 				}
-				mu.Lock()
-				switch strings.ToUpper(args[0]) {
-				case "SET":
-					data[args[1]] = args[2]
-					io.WriteString(conn, "+OK\r\n")
-				case "GET":
-					if v, ok := data[args[1]]; ok {
-						fmt.Fprintf(conn, "$%d\r\n%s\r\n", len(v), v)
-					} else {
-						io.WriteString(conn, "$-1\r\n")
-					}
+				answer := ""
+				switch name := strings.ToUpper(args[0]); {
+				case name == "MULTI":
+					multi, queued, answer = true, nil, "+OK\r\n"
+				case name == "EXEC":
+					multi, answer = false, fmt.Sprintf("*%d\r\n%s", len(queued), strings.Join(queued, ""))
+				case multi:
+					queued, answer = append(queued, run(args)), "+QUEUED\r\n"
 				default:
-					io.WriteString(conn, "-ERR unknown command\r\n")
+					answer = run(args)
 				}
-				mu.Unlock()
+				io.WriteString(conn, answer)
 			}
 		}()
 	}
@@ -182,28 +216,40 @@ func TestTCP(t *testing.T) {
 	}
 }
 
-// The same through the command line, with a real app, a real client library and,
-// if REPLAY_REDIS_SERVER names its program, a real Redis.
-func TestTCPCommand(t *testing.T) {
+// Uses the Redis client libraries of every language. The server is a real one if
+// REPLAY_REDIS_SERVER names its program.
+func TestRedis(t *testing.T) {
 	replay, tmp, db, stopDB := setup(t)
-	redis, stopRedis := "", func() {}
+	redis, redisTLS, stopRedis := "", "", func() {}
+	cert, key := certificate(t, tmp)
 	if bin := os.Getenv("REPLAY_REDIS_SERVER"); bin != "" {
-		redis = freeAddr(t)
-		stopRedis = start(t, redis, nil, bin, "--port", port(redis), "--bind", "127.0.0.1", "--save", "", "--dir", tmp)
+		redis, redisTLS = freeAddr(t), freeAddr(t)
+		stopRedis = start(t, redis, nil, bin, "--port", port(redis), "--bind", "127.0.0.1", "--save", "", "--dir", tmp, "--requirepass", "redis-hunter2",
+			"--tls-port", port(redisTLS), "--tls-cert-file", cert, "--tls-key-file", key, "--tls-auth-clients", "no")
 	} else {
 		real := listen(t)
 		go store(real)
 		redis, stopRedis = real.Addr().String(), func() { real.Close() }
 	}
+	// Half of the apps get a server that is only reached with TLS.
+	address := func(name string) string {
+		if a := maybeTLS(name, redisTLS); redisTLS != "" && a != redisTLS {
+			return a
+		}
+		return redis
+	}
 	set := []string{"--set", "DB_PORT={mysql_port}", "--set", "APP_PORT={app_port}", "--set", "STORE={redis}"}
 	sessions, ids := map[string]*session{}, map[string]string{}
 	for name, command := range languages(t, tmp) {
+		if !fullApp(name) {
+			continue
+		}
 		if name == "php" && exec.Command("php", "-r", "exit(class_exists('Redis') ? 0 : 1);").Run() != nil {
 			t.Log("php skipped: the redis extension is not installed")
 			continue
 		}
 		s := &session{replay: replay, tapes: filepath.Join(tmp, "tapes-"+name), front: freeAddr(t), command: command}
-		args := append([]string{"record", "--workers", "1", "--dir", s.tapes, "--listen", s.front, "--db", db, "--tcp", "redis=" + redis}, set...)
+		args := append([]string{"record", "--workers", "1", "--dir", s.tapes, "--listen", s.front, "--db", db, "--redis", address(name), "--upstream-ca", cert}, set...)
 		stop := start(t, s.front, nil, replay, append(append(args, "--"), command...)...)
 		s.get(t, "/store?key=a", 500) // some clients connect here and keep the connection
 		s.newest(t, 1)
@@ -211,6 +257,45 @@ func TestTCPCommand(t *testing.T) {
 		ids[name] = s.newest(t, 2)
 		stop()
 		sessions[name] = s
+		file, err := os.ReadFile(filepath.Join(s.tapes, ids[name]+".json"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		recorded, err := tape.Load(s.tapes, ids[name])
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, e := range append(recorded.Events, recorded.Background...) {
+			file = append(append(file, e.Query...), bytes.Join(e.Response, nil)...)
+		}
+		for _, secret := range []string{"hunter2", "ada@"} {
+			if bytes.Contains(file, []byte(secret)) {
+				t.Errorf("%s: the recording contains %q", name, secret)
+			}
+		}
+	}
+	visits := func() string {
+		conn, err := net.Dial("tcp", redis)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close()
+		r := bufio.NewReader(conn)
+		fmt.Fprint(conn, command("AUTH", "redis-hunter2"), command("GET", "visits"))
+		out := ""
+		for range 3 { // +OK, the length and the value
+			line, err := r.ReadString('\n')
+			if err != nil {
+				t.Fatal(err)
+			}
+			out += line
+		}
+		return out
+	}
+	if redisTLS != "" {
+		for name, s := range sessions {
+			s.readOnly(t, "/store?key=b", visits, append([]string{"--db", db, "--redis", address("not " + name), "--upstream-ca", cert}, set...)...)
+		}
 	}
 	stopDB()
 	stopRedis()
@@ -218,7 +303,7 @@ func TestTCPCommand(t *testing.T) {
 	for name, s := range sessions {
 		t.Run(name, func(t *testing.T) {
 			for mode, want := range map[string]string{"": "STILL FAILING", "fixed": "FIXED"} {
-				args := append([]string{"run", "--dir", s.tapes, "--app", freeAddr(t), "--db-listen", freeAddr(t), "--out-listen", freeAddr(t)}, set...)
+				args := append([]string{"run", "--dir", s.tapes, "--app", freeAddr(t), "--db-listen", freeAddr(t), "--redis-listen", freeAddr(t), "--out-listen", freeAddr(t)}, set...)
 				cmd := exec.Command(replay, append(append(args, ids[name], "--"), s.command...)...)
 				cmd.Env = append(os.Environ(), "DEMO_MODE="+mode)
 				out, _ := cmd.CombinedOutput()

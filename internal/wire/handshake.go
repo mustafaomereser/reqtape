@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"regexp"
 )
 
 // Capabilities that change the response format are negotiated away, so that
@@ -40,7 +41,7 @@ func RestrictGreeting(b []byte) (version string, err error) {
 
 // RestrictClient clears capabilities that some drivers send even when the server does not offer them.
 func RestrictClient(b []byte) error {
-	if len(b) < 4 {
+	if len(b) < 32 {
 		return errors.New("short client handshake")
 	}
 	caps := binary.LittleEndian.Uint32(b)
@@ -67,8 +68,69 @@ func Greeting(version string) []byte {
 	return append(b, "mysql_native_password\x00"...)
 }
 
-// OK builds a plain success packet.
-func OK(affected byte) []byte { return []byte{0, affected, 0, 2, 0, 0, 0} }
+// StatusAutocommit is the server status outside a transaction.
+const StatusAutocommit uint16 = 2
+
+const statusInTransaction uint16 = 1
+
+// OK builds a plain success packet. Some drivers learn from the status whether a
+// transaction is open.
+func OK(affected byte, status uint16) []byte {
+	return []byte{0, affected, 0, byte(status), byte(status >> 8), 0, 0}
+}
+
+// Status returns the server status after a response.
+func Status(response [][]byte, before uint16) uint16 {
+	if len(response) == 0 {
+		return before
+	}
+	switch last := response[len(response)-1]; {
+	case len(last) > 0 && last[0] == 0:
+		return okStatus(last) & (statusInTransaction | StatusAutocommit)
+	case isEOF(last):
+		return eofStatus(last) & (statusInTransaction | StatusAutocommit)
+	}
+	return before
+}
+
+var (
+	beginPattern = regexp.MustCompile(`(?i)^\s*(?:begin|start\s+transaction)\b`)
+	endPattern   = regexp.MustCompile(`(?i)^\s*(?:commit|rollback(?:\s+work)?\s*(?:;|$|and))`)
+)
+
+// StatusAfter returns the server status after a transaction command.
+func StatusAfter(query []byte, before uint16) uint16 {
+	switch {
+	case beginPattern.Match(query):
+		return before | statusInTransaction
+	case endPattern.Match(query):
+		return before &^ statusInTransaction
+	}
+	return before
+}
+
+// OffersTLS reports whether a greeting allows TLS. Call it before RestrictGreeting.
+func OffersTLS(greeting []byte) bool {
+	lo := bytes.IndexByte(greeting, 0) + 14
+	return lo >= 14 && len(greeting) >= lo+2 && binary.LittleEndian.Uint16(greeting[lo:])&(1<<11) != 0
+}
+
+// Nonce returns the random value of a checked greeting, which passwords are mixed with.
+func Nonce(greeting []byte) []byte {
+	first := bytes.IndexByte(greeting, 0) + 5
+	second := first + 8 + 1 + 2 + 1 + 2 + 2 + 1 + 10
+	if len(greeting) < second+12 {
+		return nil
+	}
+	return append(append([]byte(nil), greeting[first:first+8]...), greeting[second:second+12]...)
+}
+
+// WithTLS marks a client handshake as belonging to a connection with TLS.
+func WithTLS(hello []byte) []byte {
+	out := append([]byte(nil), hello...)
+	binary.LittleEndian.PutUint32(out, binary.LittleEndian.Uint32(out)|1<<11)
+	return out
+}
 
 // Error builds an error packet with SQLSTATE HY000.
 func Error(msg string) []byte {

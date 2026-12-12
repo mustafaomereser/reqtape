@@ -14,7 +14,7 @@ import (
 )
 
 // startPostgres starts a throwaway PostgreSQL server that asks for a password.
-func startPostgres(t *testing.T, tmp string) (addr string, stop func()) {
+func startPostgres(t *testing.T, tmp, cert, key string) (addr string, stop func()) {
 	t.Helper()
 	bin := os.Getenv("REPLAY_POSTGRES_BIN")
 	if bin == "" {
@@ -33,12 +33,12 @@ func startPostgres(t *testing.T, tmp string) (addr string, stop func()) {
 		t.Fatalf("%v\n%s", err, out)
 	}
 	addr = freeAddr(t)
-	stop = start(t, addr, nil, filepath.Join(bin, "postgres"+exe), "-D", data, "-p", port(addr), "-h", "127.0.0.1", "-c", "unix_socket_directories=")
+	stop = start(t, addr, nil, filepath.Join(bin, "postgres"+exe), "-D", data, "-p", port(addr), "-h", "127.0.0.1", "-c", "unix_socket_directories=",
+		"-c", "ssl=on", "-c", "ssl_cert_file="+cert, "-c", "ssl_key_file="+key)
 	var out []byte
 	var err error
 	for range 100 { // the port may be open before the server is ready
-		sql := exec.Command(filepath.Join(bin, "psql"+exe), "-X", "-v", "ON_ERROR_STOP=1", "-1", "-h", "127.0.0.1", "-p", port(addr), "-U", "demo", "postgres")
-		sql.Env = append(os.Environ(), "PGPASSWORD=secret", "PGCLIENTENCODING=UTF8")
+		sql := psql(addr)
 		sql.Stdin = strings.NewReader(`
 			CREATE TABLE customers (id SERIAL PRIMARY KEY, name TEXT, email TEXT UNIQUE);
 			CREATE TABLE orders (id INT PRIMARY KEY, customer_id INT, note TEXT, created_at TIMESTAMPTZ);
@@ -54,9 +54,16 @@ func startPostgres(t *testing.T, tmp string) (addr string, stop func()) {
 	return
 }
 
+func psql(addr string, args ...string) *exec.Cmd {
+	cmd := exec.Command(filepath.Join(os.Getenv("REPLAY_POSTGRES_BIN"), "psql"), append([]string{"-X", "-v", "ON_ERROR_STOP=1", "-1", "-h", "127.0.0.1", "-p", port(addr), "-U", "demo", "-d", "postgres"}, args...)...)
+	cmd.Env = append(os.Environ(), "PGPASSWORD=secret", "PGCLIENTENCODING=UTF8")
+	return cmd
+}
+
 func TestPostgres(t *testing.T) {
 	tmp := t.TempDir()
-	db, stopDB := startPostgres(t, tmp)
+	cert, key := certificate(t, tmp)
+	db, stopDB := startPostgres(t, tmp, cert, key)
 	replay := buildReplay(t, tmp)
 	commands := map[string][]string{"php": {"php", "-S", "{app}", "app/postgres.php"}}
 	for name, command := range languages(t, tmp) {
@@ -65,16 +72,22 @@ func TestPostgres(t *testing.T) {
 			commands[name] = []string{command[0], "app/node/postgres.js"}
 		case "python":
 			commands[name] = []string{command[0], "app/python/postgres.py"}
-		case "go":
+		case "go", "java", "csharp", "ruby":
 			commands[name] = command
 		}
+	}
+	address := func(name string) string {
+		if strings.HasSuffix(name, "csharp") {
+			return db // Npgsql cannot log in when only replay's own connection uses TLS
+		}
+		return maybeTLS(name, db)
 	}
 	set := []string{"--set", "PG_PORT={postgres_port}", "--set", "APP_PORT={app_port}"}
 	sessions, ids := map[string]*session{}, map[string]string{}
 	signup := ""
 	for name, command := range commands {
 		s := &session{replay: replay, tapes: filepath.Join(tmp, "tapes-"+name), front: freeAddr(t), command: command}
-		args := append([]string{"record", "--workers", "1", "--dir", s.tapes, "--listen", s.front, "--pg", db}, set...)
+		args := append([]string{"record", "--workers", "1", "--dir", s.tapes, "--listen", s.front, "--pg", address(name), "--upstream-ca", cert}, set...)
 		stop := start(t, s.front, nil, replay, append(append(args, "--"), command...)...)
 		if name == "php" {
 			s.get(t, "/signup?email=ada@example.com", 500)
@@ -98,6 +111,13 @@ func TestPostgres(t *testing.T) {
 				}
 			}
 		}
+	}
+	count := func() string { return query(t, psql(db, "-At", "-c", "SELECT count(*) FROM views")) }
+	for name, s := range sessions {
+		if name == "go" {
+			continue // uses COPY, which is refused
+		}
+		s.readOnly(t, "/order?id=2", count, append([]string{"--pg", address("not " + name), "--upstream-ca", cert}, set...)...)
 	}
 	stopDB()
 	time.Sleep(1100 * time.Millisecond) // moves the time-dependent queries to another second

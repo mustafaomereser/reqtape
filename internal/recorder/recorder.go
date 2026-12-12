@@ -11,11 +11,13 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"regexp"
 	"slices"
 	"sync"
 	"time"
 
 	"replay/internal/pgwire"
+	"replay/internal/resp"
 	"replay/internal/tape"
 	"replay/internal/wire"
 )
@@ -30,10 +32,16 @@ const (
 
 type Recorder struct {
 	Dir      string
-	DB       string   // address of the real database
-	Postgres string   // address of the real PostgreSQL server, if there is one
+	DB       Server // the real MySQL server
+	Postgres Server // the others are optional
+	Redis    Server
+	Mongo    Server
 	KeepAll  bool     // keep every request, not only 5xx
 	Services []string // names passed to ServeTCP
+	// ReadOnly keeps the app from changing anything in the databases or elsewhere.
+	ReadOnly bool
+	// Saved, if set, is called with each recording that was written to disk.
+	Saved func(*tape.Tape)
 	// Mask turns a recording into what may be written to disk; nil keeps it as it is.
 	Mask func(*tape.Tape) (*tape.Tape, error)
 
@@ -45,6 +53,7 @@ type Recorder struct {
 	current          *capture
 	version          string
 	settings         map[string]string // reported by PostgreSQL
+	mongo            map[string]string // reported by MongoDB
 	outside          []*tape.Event
 	prepared         []*tape.Event // statements prepared during earlier requests
 	outsideCalls     []*tape.Call
@@ -97,7 +106,14 @@ func (r *Recorder) Handler(app *url.URL) http.Handler {
 			Rewrite: func(p *httputil.ProxyRequest) {
 				p.SetURL(app)
 				p.Out.Host = p.In.Host
+				// What a web server in front of replay says must reach the app.
+				p.Out.Header["X-Forwarded-For"] = p.In.Header["X-Forwarded-For"]
 				p.SetXForwarded()
+				for _, name := range []string{"Forwarded", "X-Forwarded-Host", "X-Forwarded-Proto"} {
+					if v := p.In.Header[name]; v != nil {
+						p.Out.Header[name] = v
+					}
+				}
 			},
 			ModifyResponse: func(res *http.Response) error {
 				c.tape.Response.Status = res.StatusCode
@@ -127,7 +143,7 @@ func (r *Recorder) finish(body *bodyHead) {
 	r.mu.Lock()
 	c := r.current
 	r.current = nil
-	version, settings := r.version, r.settings
+	version, settings, mongo := r.version, r.settings, r.mongo
 	outside, outsideCalls := slices.Concat(r.outside, r.prepared), slices.Clone(r.outsideCalls)
 	outsideExchanges := slices.Clone(r.outsideExchanges)
 	r.mu.Unlock()
@@ -137,7 +153,7 @@ func (r *Recorder) finish(body *bodyHead) {
 	t.Services = r.Services
 	t.DurationMS = time.Since(t.Time).Milliseconds()
 	t.ServerVersion = version
-	t.Postgres, t.PostgresSettings = r.Postgres != "", settings
+	t.Databases, t.PostgresSettings, t.MongoSettings = r.databases(), settings, mongo
 	t.Response.Body, t.Response.Truncated = body.head, body.truncated
 	if !r.KeepAll && t.Response.Status < 500 {
 		return
@@ -159,6 +175,9 @@ func (r *Recorder) finish(body *bodyHead) {
 		return
 	}
 	log.Printf("recorded: %s  %d  %s %s  (%d database events, %d outbound calls, %d other exchanges)", t.ID, t.Response.Status, t.Request.Method, t.Request.URI, len(t.Events), len(t.Calls), len(t.Exchanges))
+	if r.Saved != nil {
+		r.Saved(t)
+	}
 }
 
 func (r *Recorder) reject(why string) {
@@ -177,13 +196,28 @@ func (r *Recorder) begin() *capture {
 	return r.current
 }
 
-func isPrepare(e *tape.Event) bool { return e.Op == wire.ComStmtPrepare || e.Op == pgwire.Describe }
+// isPrepare reports commands that a connection needs once, however long it is used.
+func isPrepare(e *tape.Event) bool {
+	return e.Op == wire.ComStmtPrepare || e.Op == pgwire.Describe || e.Op == resp.Op && resp.Setup(tape.Keyword(e.Query))
+}
+
+var serverQuestion = regexp.MustCompile(`(?i)^\s*(?:SHOW\s+(?:SESSION\s+|GLOBAL\s+)?(?:VARIABLES|STATUS|COLLATION)\b|SHOW\s+\w+\s*;?\s*$|SELECT\s+(?:@@|VERSION\(\)))|\bpg_type\b|\bpg_catalog\b`)
+
+// asksAboutServer reports queries that drivers send once per connection, which may
+// be opened during any request, to find out about settings and types.
+func asksAboutServer(e *tape.Event) bool {
+	switch e.Op {
+	case wire.ComQuery, pgwire.Query, pgwire.Describe, pgwire.Execute:
+		return serverQuestion.Match(e.Query)
+	}
+	return false
+}
 
 // add records e. earlier is the event that prepared its statement, if any.
 func (r *Recorder) add(c *capture, earlier, e *tape.Event, size int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	if c != nil && isPrepare(e) && size <= maxBackgroundSize && !bytes.ContainsRune(e.Query, '\'') {
+	if c != nil && size <= maxBackgroundSize && (isPrepare(e) && !bytes.ContainsRune(e.Query, '\'') || asksAboutServer(e)) {
 		// The app may use what it learned here in any later request, even without
 		// running the statement. Values in the SQL would belong to this request.
 		r.prepared = remember(r.prepared, e, func(o *tape.Event) bool {
@@ -258,18 +292,24 @@ func (r *Recorder) ServeDB(l net.Listener) error {
 }
 
 func (r *Recorder) proxyDB(client net.Conn) error {
-	server, err := net.DialTimeout("tcp", r.DB, 10*time.Second)
+	conn, err := r.DB.dial()
 	if err != nil {
 		return err
 	}
-	defer server.Close()
-	cr, sr := bufio.NewReader(client), bufio.NewReader(server)
-	cw := bufio.NewWriter(client)
-
-	if ok, err := r.relayAuth(cr, sr, client, server); err != nil || !ok {
+	defer conn.Close()
+	user, login := &mysqlSide{conn: client, r: bufio.NewReader(client)}, &mysqlSide{conn: conn, r: bufio.NewReader(conn)}
+	if ok, err := r.relayAuth(user, login); err != nil || !ok {
 		return err
 	}
+	cr, sr, server := user.r, login.r, login.conn
+	cw := bufio.NewWriter(client)
+	if r.ReadOnly {
+		if err := mysqlReadOnly(server, sr); err != nil {
+			return err
+		}
+	}
 
+	status := wire.StatusAutocommit
 	session := wire.NewSession()
 	for {
 		p, err := wire.ReadPacket(cr)
@@ -281,6 +321,24 @@ func (r *Recorder) proxyDB(client net.Conn) error {
 		}
 		active := r.begin()
 		cmd := session.Decode(p.Payload)
+		if r.ReadOnly {
+			if answer, assumed := mysqlLocal(cmd, status); answer != nil {
+				r.add(active, nil, &tape.Event{
+					Op: cmd.Op, SQL: string(cmd.Query), Query: cmd.Query, Args: cmd.Args, Params: cmd.Params, Long: cmd.Long,
+					Response: [][]byte{answer}, Assumed: assumed,
+				}, len(p.Payload))
+				if _, err := wire.WritePacket(client, 1, answer); err != nil {
+					return nil
+				}
+				continue
+			}
+			if cmd.Op == wire.ComQuery || cmd.Op == wire.ComStmtPrepare {
+				p.Payload = readWrite.ReplaceAll(p.Payload, []byte("READ ONLY"))
+			}
+			if cmd.Op == wire.ComStmtPrepare && tape.CanAssume(wire.Command{Op: wire.ComQuery, Query: cmd.Query}) {
+				p.Payload = append([]byte{wire.ComStmtPrepare}, harmlessSQL(tape.Params(cmd.Query))...)
+			}
+		}
 		if _, err := wire.WritePacket(server, 0, p.Payload); err != nil {
 			return err
 		}
@@ -336,70 +394,11 @@ func (r *Recorder) proxyDB(client net.Conn) error {
 		if err != nil {
 			return err
 		}
-	}
-}
-
-// relayAuth passes authentication through. None of it is recorded.
-func (r *Recorder) relayAuth(cr, sr *bufio.Reader, client, server net.Conn) (bool, error) {
-	forward := func(from *bufio.Reader, to net.Conn) ([]byte, error) {
-		p, err := wire.ReadPacket(from)
-		if err != nil {
-			return nil, err
-		}
-		if len(p.Payload) == 0 {
-			p.Payload = []byte{}
-		}
-		_, err = wire.WritePacket(to, p.Seq, p.Payload)
-		return p.Payload, err
-	}
-
-	g, err := wire.ReadPacket(sr)
-	if err != nil {
-		return false, err
-	}
-	if len(g.Payload) > 0 && g.Payload[0] == 0xff {
-		_, err = wire.WritePacket(client, g.Seq, g.Payload)
-		return false, err
-	}
-	version, err := wire.RestrictGreeting(g.Payload)
-	if err != nil {
-		return false, err
-	}
-	r.mu.Lock()
-	r.version = version
-	r.mu.Unlock()
-	if _, err := wire.WritePacket(client, g.Seq, g.Payload); err != nil {
-		return false, err
-	}
-
-	hello, err := wire.ReadPacket(cr)
-	if err != nil {
-		return false, err
-	}
-	if err := wire.RestrictClient(hello.Payload); err != nil {
-		return false, err
-	}
-	if _, err := wire.WritePacket(server, hello.Seq, hello.Payload); err != nil {
-		return false, err
-	}
-	for {
-		b, err := forward(sr, client)
-		if err != nil {
-			return false, err
-		}
-		if len(b) == 0 {
-			return false, errors.New("empty authentication packet")
-		}
-		switch {
-		case b[0] == 0x00:
-			return true, nil
-		case b[0] == 0xff:
-			return false, nil
-		case b[0] == 0x01 && len(b) == 2 && b[1] == 3: // caching_sha2 fast authentication succeeded
-			continue
-		}
-		if _, err := forward(cr, server); err != nil {
-			return false, err
+		status = wire.Status(e.Response, status)
+		if r.ReadOnly && cmd.Op == wire.ComResetConn {
+			if err := mysqlReadOnly(server, sr); err != nil {
+				return err
+			}
 		}
 	}
 }

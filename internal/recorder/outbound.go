@@ -34,6 +34,11 @@ func (r *Recorder) Outbound(transport http.RoundTripper) http.Handler {
 		}
 
 		rec := r.startCall(&tape.Call{Method: req.Method, URL: req.URL.String(), RequestBody: body})
+		if r.ReadOnly && req.Method != http.MethodGet && req.Method != http.MethodHead && req.Method != http.MethodOptions {
+			log.Printf("outbound %s %s: blocked, recording is read-only", req.Method, req.URL.Host)
+			rec.update(func(c *tape.Call) { c.Error = "blocked while recording read-only" })
+			panic(http.ErrAbortHandler)
+		}
 		res, err := transport.RoundTrip(out)
 		if err != nil {
 			log.Printf("outbound %s %s: %v", req.Method, req.URL.Host, err)

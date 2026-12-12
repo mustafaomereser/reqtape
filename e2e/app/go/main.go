@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	_ "github.com/go-sql-driver/mysql"
 	"github.com/redis/go-redis/v9"
@@ -20,7 +21,7 @@ func main() {
 	if os.Getenv("PG_PORT") != "" {
 		postgres()
 	}
-	db, err := sql.Open("mysql", "root@tcp(127.0.0.1:"+os.Getenv("DB_PORT")+")/demo")
+	db, err := sql.Open("mysql", "root:"+os.Getenv("DB_PASSWORD")+"@tcp(127.0.0.1:"+os.Getenv("DB_PORT")+")/demo")
 	if err != nil {
 		log.Fatal(err)
 	}
@@ -65,14 +66,31 @@ func main() {
 		return strings.ToUpper(answer.Charge.ID), nil
 	}))
 	// The client connects on first use and keeps the connection.
-	store := redis.NewClient(&redis.Options{Addr: os.Getenv("STORE"), PoolSize: 1, MaxRetries: -1})
+	store := redis.NewClient(&redis.Options{Addr: os.Getenv("STORE"), Password: "redis-hunter2", PoolSize: 1, MaxRetries: -1})
 	http.HandleFunc("/store", handle(func(r *http.Request) (any, error) {
-		v, err := store.Get(r.Context(), r.URL.Query().Get("key")).Result()
+		ctx := r.Context()
+		if err := store.HSet(ctx, "user", "email", "ada@example.com", "seen", time.Now().Unix()).Err(); err != nil {
+			return nil, err
+		}
+		if _, err := store.TxPipelined(ctx, func(p redis.Pipeliner) error {
+			p.Incr(ctx, "visits")
+			p.HGetAll(ctx, "user")
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		if user, err := store.HGetAll(ctx, "user").Result(); err != nil || user["email"] == "" {
+			return nil, errors.Join(err, errors.New("no email"))
+		}
+		v, err := store.Get(ctx, r.URL.Query().Get("key")).Result()
 		if errors.Is(err, redis.Nil) && fixed {
 			return "default", nil
 		}
 		return v, err
 	}))
+	if url := os.Getenv("MONGO"); url != "" {
+		mongoRoutes(url)
+	}
 	log.Fatal(http.ListenAndServe("127.0.0.1:"+os.Getenv("APP_PORT"), nil))
 }
 

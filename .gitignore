@@ -2,3 +2,4 @@
 .replay/
 node_modules/
 .venv/
+.wrangler/

@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const Version = 2
+const Version = 3
 
 type Tape struct {
 	Version       int       `json:"version"`
@@ -27,11 +27,12 @@ type Tape struct {
 	Response      Response  `json:"response"`
 	Events        []*Event  `json:"events"`
 	Calls         []*Call   `json:"calls,omitempty"`
-	// Postgres is set when the app was given a PostgreSQL address; the settings are
-	// what the server reports to every client that connects.
-	Postgres         bool              `json:"postgres,omitempty"`
+	// Databases are the ones the app was given an address for.
+	Databases []string `json:"databases,omitempty"`
+	// PostgresSettings is what the server reports to every client that connects.
 	PostgresSettings map[string]string `json:"postgres_settings,omitempty"`
-	Services         []string          `json:"services,omitempty"` // names used in Exchanges
+	MongoSettings    map[string]string `json:"mongo_settings,omitempty"` // from its answer to a handshake
+	Services         []string          `json:"services,omitempty"`       // names used in Exchanges
 	Exchanges        []*Exchange       `json:"exchanges,omitempty"`
 	// Background traffic ran outside any request (app startup, pool checks).
 	Background          []*Event    `json:"background,omitempty"`
@@ -79,6 +80,7 @@ type Event struct {
 	Params   int      `json:"params,omitempty"` // number of parameters in Args
 	Long     []byte   `json:"long,omitempty"`   // parameter data sent ahead of the execution
 	Response [][]byte `json:"response"`
+	Assumed  bool     `json:"assumed,omitempty"` // made up while recording read-only
 }
 
 func NewID() string {
