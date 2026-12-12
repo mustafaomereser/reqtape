@@ -2,23 +2,24 @@
 package main
 
 import (
-	"bufio"
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"io"
 	"log"
-	"net"
 	"net/http"
 	"os"
 	"strings"
 
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/redis/go-redis/v9"
 )
 
 var fixed = os.Getenv("DEMO_MODE") == "fixed"
 
 func main() {
+	if os.Getenv("PG_PORT") != "" {
+		postgres()
+	}
 	db, err := sql.Open("mysql", "root@tcp(127.0.0.1:"+os.Getenv("DB_PORT")+")/demo")
 	if err != nil {
 		log.Fatal(err)
@@ -63,24 +64,14 @@ func main() {
 		}
 		return strings.ToUpper(answer.Charge.ID), nil
 	}))
-	// Reads a value from a Redis-like store over a plain connection.
-	http.HandleFunc("/store", handle(func(*http.Request) (any, error) {
-		conn, err := net.Dial("tcp", os.Getenv("STORE"))
-		if err != nil {
-			return nil, err
+	// The client connects on first use and keeps the connection.
+	store := redis.NewClient(&redis.Options{Addr: os.Getenv("STORE"), PoolSize: 1, MaxRetries: -1})
+	http.HandleFunc("/store", handle(func(r *http.Request) (any, error) {
+		v, err := store.Get(r.Context(), r.URL.Query().Get("key")).Result()
+		if errors.Is(err, redis.Nil) && fixed {
+			return "default", nil
 		}
-		defer conn.Close()
-		if _, err := io.WriteString(conn, "*2\r\n$3\r\nGET\r\n$7\r\nnothing\r\n"); err != nil {
-			return nil, err
-		}
-		answer, err := bufio.NewReader(conn).ReadString('\n')
-		if err != nil {
-			return nil, err
-		}
-		if strings.HasPrefix(answer, "$-1") && !fixed {
-			return nil, errors.New("value is missing")
-		}
-		return "default", nil
+		return v, err
 	}))
 	log.Fatal(http.ListenAndServe("127.0.0.1:"+os.Getenv("APP_PORT"), nil))
 }

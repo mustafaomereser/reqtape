@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"replay/internal/pgwire"
 	"replay/internal/tape"
 	"replay/internal/wire"
 )
@@ -30,6 +31,7 @@ const (
 type Recorder struct {
 	Dir      string
 	DB       string   // address of the real database
+	Postgres string   // address of the real PostgreSQL server, if there is one
 	KeepAll  bool     // keep every request, not only 5xx
 	Services []string // names passed to ServeTCP
 	// Mask turns a recording into what may be written to disk; nil keeps it as it is.
@@ -42,7 +44,9 @@ type Recorder struct {
 	mu               sync.Mutex
 	current          *capture
 	version          string
+	settings         map[string]string // reported by PostgreSQL
 	outside          []*tape.Event
+	prepared         []*tape.Event // statements prepared during earlier requests
 	outsideCalls     []*tape.Call
 	outsideExchanges []*tape.Exchange
 }
@@ -123,8 +127,8 @@ func (r *Recorder) finish(body *bodyHead) {
 	r.mu.Lock()
 	c := r.current
 	r.current = nil
-	version := r.version
-	outside, outsideCalls := slices.Clone(r.outside), slices.Clone(r.outsideCalls)
+	version, settings := r.version, r.settings
+	outside, outsideCalls := slices.Concat(r.outside, r.prepared), slices.Clone(r.outsideCalls)
 	outsideExchanges := slices.Clone(r.outsideExchanges)
 	r.mu.Unlock()
 
@@ -133,6 +137,7 @@ func (r *Recorder) finish(body *bodyHead) {
 	t.Services = r.Services
 	t.DurationMS = time.Since(t.Time).Milliseconds()
 	t.ServerVersion = version
+	t.Postgres, t.PostgresSettings = r.Postgres != "", settings
 	t.Response.Body, t.Response.Truncated = body.head, body.truncated
 	if !r.KeepAll && t.Response.Status < 500 {
 		return
@@ -172,9 +177,19 @@ func (r *Recorder) begin() *capture {
 	return r.current
 }
 
-func (r *Recorder) add(c *capture, st *wire.Stmt, e *tape.Event, size int) {
+func isPrepare(e *tape.Event) bool { return e.Op == wire.ComStmtPrepare || e.Op == pgwire.Describe }
+
+// add records e. earlier is the event that prepared its statement, if any.
+func (r *Recorder) add(c *capture, earlier, e *tape.Event, size int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if c != nil && isPrepare(e) && size <= maxBackgroundSize && !bytes.ContainsRune(e.Query, '\'') {
+		// The app may use what it learned here in any later request, even without
+		// running the statement. Values in the SQL would belong to this request.
+		r.prepared = remember(r.prepared, e, func(o *tape.Event) bool {
+			return o.Op == e.Op && bytes.Equal(o.Query, e.Query) && bytes.Equal(o.Args, e.Args)
+		})
+	}
 	if c == nil {
 		if size <= maxBackgroundSize {
 			r.outside = remember(r.outside, e, func(o *tape.Event) bool {
@@ -186,12 +201,13 @@ func (r *Recorder) add(c *capture, st *wire.Stmt, e *tape.Event, size int) {
 	if c != r.current || c.rejected != "" {
 		return
 	}
-	if e.Op == wire.ComStmtPrepare {
-		c.prepared[string(e.Query)] = true
-	} else if st != nil && !c.prepared[string(st.Query)] {
+	key := func(e *tape.Event) string { return string(e.Op) + string(e.Query) }
+	if isPrepare(e) {
+		c.prepared[key(e)] = true
+	} else if earlier != nil && !c.prepared[key(earlier)] {
 		// A pooled connection prepared this earlier; the replayed app will prepare it again.
-		c.prepared[string(st.Query)] = true
-		c.tape.Events = append(c.tape.Events, &tape.Event{Op: wire.ComStmtPrepare, SQL: string(st.Query), Query: st.Query, Response: st.Response})
+		c.prepared[key(earlier)] = true
+		c.tape.Events = append(c.tape.Events, earlier)
 	}
 	if c.grow(size); c.rejected != "" {
 		return
@@ -277,26 +293,42 @@ func (r *Recorder) proxyDB(client net.Conn) error {
 
 		e := &tape.Event{Op: cmd.Op, SQL: string(cmd.Query), Query: cmd.Query, Args: cmd.Args, Params: cmd.Params, Long: cmd.Long}
 		size, seq := len(p.Payload), byte(1)
+		// Each packet is held back until the next one arrives. The last one is sent
+		// after the event was recorded; otherwise the request could finish first and
+		// lose its last query.
+		var held []byte
+		release := func() (err error) {
+			if held != nil {
+				seq, err = wire.WritePacket(cw, seq, held)
+				held = nil
+			}
+			return err
+		}
 		err = wire.ReadResponse(sr, cmd.Op, func(q wire.Packet) error {
 			if size += len(q.Payload); size <= maxEventBytes {
 				e.Response = append(e.Response, q.Payload)
 			}
-			var err error
-			if seq, err = wire.WritePacket(cw, seq, q.Payload); err != nil {
+			if err := release(); err != nil {
 				return err
 			}
+			held = q.Payload
 			if sr.Buffered() == 0 {
 				return cw.Flush()
 			}
 			return nil
 		})
-		// Record before the client sees the end of the response; otherwise the
-		// request could finish first and lose its last query.
 		if err == nil {
 			if cmd.Op == wire.ComStmtPrepare {
 				session.Prepared(cmd.Query, e.Response)
 			}
-			r.add(active, cmd.Stmt, e, size)
+			var earlier *tape.Event
+			if st := cmd.Stmt; st != nil {
+				earlier = &tape.Event{Op: wire.ComStmtPrepare, SQL: string(st.Query), Query: st.Query, Response: st.Response}
+			}
+			r.add(active, earlier, e, size)
+		}
+		if rerr := release(); err == nil {
+			err = rerr
 		}
 		if ferr := cw.Flush(); err == nil {
 			err = ferr

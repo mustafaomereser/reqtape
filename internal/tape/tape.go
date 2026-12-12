@@ -17,18 +17,22 @@ import (
 const Version = 2
 
 type Tape struct {
-	Version       int         `json:"version"`
-	ID            string      `json:"id"`
-	Time          time.Time   `json:"time"`
-	DurationMS    int64       `json:"duration_ms"`
-	ServerVersion string      `json:"server_version"`
-	Masked        bool        `json:"masked"`
-	Request       Request     `json:"request"`
-	Response      Response    `json:"response"`
-	Events        []*Event    `json:"events"`
-	Calls         []*Call     `json:"calls,omitempty"`
-	Services      []string    `json:"services,omitempty"` // names used in Exchanges
-	Exchanges     []*Exchange `json:"exchanges,omitempty"`
+	Version       int       `json:"version"`
+	ID            string    `json:"id"`
+	Time          time.Time `json:"time"`
+	DurationMS    int64     `json:"duration_ms"`
+	ServerVersion string    `json:"server_version"`
+	Masked        bool      `json:"masked"`
+	Request       Request   `json:"request"`
+	Response      Response  `json:"response"`
+	Events        []*Event  `json:"events"`
+	Calls         []*Call   `json:"calls,omitempty"`
+	// Postgres is set when the app was given a PostgreSQL address; the settings are
+	// what the server reports to every client that connects.
+	Postgres         bool              `json:"postgres,omitempty"`
+	PostgresSettings map[string]string `json:"postgres_settings,omitempty"`
+	Services         []string          `json:"services,omitempty"` // names used in Exchanges
+	Exchanges        []*Exchange       `json:"exchanges,omitempty"`
 	// Background traffic ran outside any request (app startup, pool checks).
 	Background          []*Event    `json:"background,omitempty"`
 	BackgroundCalls     []*Call     `json:"background_calls,omitempty"`
@@ -65,7 +69,8 @@ type Call struct {
 
 func (c *Call) String() string { return c.Method + " " + c.URL }
 
-// Event is a database command and its response.
+// Event is a database command and its response. Op is a MySQL command or a
+// PostgreSQL message type; the two do not overlap.
 type Event struct {
 	Op       byte     `json:"op"`
 	SQL      string   `json:"sql"` // for humans; matching uses Query

@@ -6,6 +6,7 @@ import (
 	"strings"
 	"sync"
 
+	"replay/internal/pgwire"
 	"replay/internal/wire"
 )
 
@@ -47,6 +48,14 @@ func (m *Matcher) Idle(c wire.Command) (*Event, Kind) {
 	return nil, Missing
 }
 
+// Find returns an event without consuming it.
+func (m *Matcher) Find(c wire.Command) *Event {
+	if e := find(m.events, c); e != nil {
+		return e
+	}
+	return find(m.background, c)
+}
+
 func find(events []*Event, c wire.Command) *Event {
 	for _, e := range events {
 		if e.Op == c.Op && bytes.Equal(e.Query, c.Query) && bytes.Equal(e.Args, c.Args) && bytes.Equal(e.Long, c.Long) {
@@ -63,8 +72,8 @@ func (m *Matcher) Next(c wire.Command) (*Event, Kind) {
 	defer m.mu.Unlock()
 
 	// Preparing carries no data, and every connection may repeat it.
-	if c.Op == wire.ComStmtPrepare {
-		if e := find(m.events, c); e != nil {
+	if c.Op == wire.ComStmtPrepare || c.Op == pgwire.Describe {
+		if e := m.Find(c); e != nil {
 			return e, Exact
 		}
 	}
@@ -75,8 +84,15 @@ func (m *Matcher) Next(c wire.Command) (*Event, Kind) {
 		return e, TimeOnly
 	}
 	if isWrite(c.Query) {
-		if e := m.take(c, maskValues, true); e != nil {
+		values := maskValues
+		if IsPostgres(c.Op) {
+			values = maskPostgresValues
+		}
+		if e := m.take(c, values, true); e != nil {
 			return e, Shape
+		}
+		if returning.Match(c.Query) {
+			return nil, Missing // the answer would need data
 		}
 		return nil, Assumed
 	}
@@ -110,7 +126,8 @@ func (m *Matcher) Remaining() []*Event {
 	defer m.mu.Unlock()
 	var out []*Event
 	for i, e := range m.events {
-		if !m.used[i] && (e.Op == wire.ComQuery || e.Op == wire.ComStmtExecute) {
+		c := wire.Command{Op: e.Op, Query: e.Query}
+		if !m.used[i] && c.Runs() && !(IsPostgres(e.Op) && isNeutral(c)) {
 			out = append(out, e)
 		}
 	}
@@ -122,13 +139,28 @@ var (
 	valuePattern = regexp.MustCompile(`'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*"|\b\d+(?:\.\d+)?\b`)
 )
 
+// In PostgreSQL double quotes enclose names, and those have to match.
+var (
+	postgresPattern = regexp.MustCompile(`(?i:\bE)'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*'|\b\d+(?:\.\d+)?\b`)
+	returning       = regexp.MustCompile(`(?i)\bRETURNING\b`)
+)
+
+// IsPostgres tells the operations of the two databases apart.
+func IsPostgres(op byte) bool { return op >= 0x40 }
+
+func maskPostgresValues(b []byte) []byte { return postgresPattern.ReplaceAll(b, []byte("?")) }
+
 func maskTime(b []byte) []byte   { return timePattern.ReplaceAll(b, []byte("<t>")) }
 func maskValues(b []byte) []byte { return valuePattern.ReplaceAll(b, []byte("?")) }
 
 // Params counts the placeholders in a statement.
 func Params(q []byte) int { return bytes.Count(valuePattern.ReplaceAll(q, nil), []byte("?")) }
 
-func keyword(q []byte) string {
+// Keyword returns the first word of a statement in upper case.
+func Keyword(q []byte) string {
+	if line := bytes.TrimSpace(q); bytes.HasPrefix(line, []byte("--")) && !bytes.Contains(line, []byte("\n")) {
+		return "" // pgx checks connections with a comment
+	}
 	f := strings.FieldsFunc(string(q[:min(len(q), 64)]), func(r rune) bool {
 		return !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z')
 	})
@@ -139,8 +171,8 @@ func keyword(q []byte) string {
 }
 
 func isWrite(q []byte) bool {
-	switch keyword(q) {
-	case "INSERT", "UPDATE", "DELETE", "REPLACE":
+	switch Keyword(q) {
+	case "INSERT", "UPDATE", "DELETE", "REPLACE", "MERGE":
 		return true
 	}
 	return false
@@ -153,8 +185,14 @@ func isNeutral(c wire.Command) bool {
 	case wire.ComPing, wire.ComInitDB, wire.ComResetConn, wire.ComStmtReset:
 		return true
 	case wire.ComQuery:
-		switch keyword(c.Query) {
+		switch Keyword(c.Query) {
 		case "SET", "USE", "BEGIN", "START", "COMMIT", "ROLLBACK", "SAVEPOINT", "RELEASE":
+			return true
+		}
+	case pgwire.Query, pgwire.Execute, pgwire.Describe:
+		switch Keyword(c.Query) {
+		case "", "SET", "RESET", "BEGIN", "START", "COMMIT", "END", "ROLLBACK", "ABORT", "SAVEPOINT", "RELEASE",
+			"DISCARD", "DEALLOCATE", "CLOSE", "LISTEN", "UNLISTEN":
 			return true
 		}
 	}

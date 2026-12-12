@@ -14,19 +14,22 @@ jobs:
         with: { node-version: 24 }
       - uses: actions/setup-python@v5
         with: { python-version: "3.13" }
-      - name: Install MariaDB and sample app dependencies
+      - name: Install databases and sample app dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq mariadb-server php-cli php-mysql php-curl
+          sudo apt-get install -yq mariadb-server postgresql redis-server php-cli php-mysql php-pgsql php-curl
           sudo systemctl stop mariadb || true
           # Ubuntu confines the packaged server to its own data directory.
           sudo aa-remove-unknown || true
           mkdir "$RUNNER_TEMP/mysql"
           ln -s "$(command -v mysql_install_db)" "$(command -v mysql)" "$RUNNER_TEMP/mysql/"
           ln -s /usr/sbin/mysqld "$RUNNER_TEMP/mysql/mysqld"
+          ln -s "$(pg_config --bindir 2>/dev/null || ls -d /usr/lib/postgresql/*/bin | tail -1)" "$RUNNER_TEMP/postgres"
           (cd e2e/app/node && npm ci)
           pip install -r e2e/app/python/requirements.txt
       - run: go vet ./...
       - run: go test -race -timeout 5m -v ./...
         env:
           REPLAY_MYSQL_BIN: ${{ runner.temp }}/mysql
+          REPLAY_POSTGRES_BIN: ${{ runner.temp }}/postgres
+          REPLAY_REDIS_SERVER: /usr/bin/redis-server

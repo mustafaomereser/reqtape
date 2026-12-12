@@ -207,42 +207,49 @@ func (p *Player) serve(conn net.Conn) error {
 	}
 }
 
-func (p *Player) answer(c wire.Command) [][]byte {
+// lookup finds the recorded event for a command and notes in the result how well
+// it matched.
+func (p *Player) lookup(c wire.Command) (*tape.Event, tape.Kind) {
 	p.mu.Lock()
 	active := p.active
 	p.mu.Unlock()
-	next := p.matcher.Idle
-	if active {
-		next = p.matcher.Next
-	}
-	e, kind := next(c)
 	sql := string(c.Query)
 	if !active {
+		e, kind := p.matcher.Idle(c)
 		if kind == tape.Missing {
 			log.Printf("startup query was not recorded: %s", sql)
 		}
-	} else if c.Op == wire.ComStmtExecute || c.Op == wire.ComQuery || kind == tape.Missing {
-		p.mu.Lock()
-		switch kind {
-		case tape.TimeOnly, tape.Shape:
-			p.res.Loose = append(p.res.Loose, sql)
-		case tape.Assumed:
-			p.res.Assumed = append(p.res.Assumed, sql)
-		case tape.Outside:
-			p.res.Outside = append(p.res.Outside, sql)
-		case tape.Missing:
-			if sql == "" {
-				sql = fmt.Sprintf("command 0x%02x", c.Op)
-			}
-			p.res.Missing = append(p.res.Missing, sql)
-		}
-		p.mu.Unlock()
+		return e, kind
 	}
+	e, kind := p.matcher.Next(c)
+	if !c.Runs() && kind != tape.Missing {
+		return e, kind
+	}
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch kind {
+	case tape.TimeOnly, tape.Shape:
+		p.res.Loose = append(p.res.Loose, sql)
+	case tape.Assumed:
+		p.res.Assumed = append(p.res.Assumed, sql)
+	case tape.Outside:
+		p.res.Outside = append(p.res.Outside, sql)
+	case tape.Missing:
+		if sql == "" {
+			sql = fmt.Sprintf("command 0x%02x", c.Op)
+		}
+		p.res.Missing = append(p.res.Missing, sql)
+	}
+	return e, kind
+}
+
+func (p *Player) answer(c wire.Command) [][]byte {
+	e, kind := p.lookup(c)
 	switch {
 	case e != nil:
 		return e.Response
 	case kind == tape.Missing:
-		return [][]byte{wire.Error("replay: query was not recorded: " + sql)}
+		return [][]byte{wire.Error("replay: query was not recorded: " + string(c.Query))}
 	case kind == tape.Assumed && c.Op == wire.ComStmtPrepare:
 		return wire.PrepareOK(tape.Params(c.Query))
 	case kind == tape.Assumed:

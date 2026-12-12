@@ -11,6 +11,8 @@ import (
 	"replay/internal/tape"
 )
 
+const setupExchanges = 3
+
 // ServeTCP forwards and records connections to a service with a request and
 // response protocol that replay does not need to understand.
 func (r *Recorder) ServeTCP(l net.Listener, service, upstream string) error {
@@ -67,6 +69,8 @@ type conversation struct {
 	service string
 	current *tape.Exchange
 	in      *capture
+	count   int  // exchanges so far
+	partial bool // current went on after its request was over
 }
 
 func (c *conversation) sent(b []byte) {
@@ -90,6 +94,7 @@ func (c *conversation) received(b []byte) {
 func (c *conversation) begin() {
 	c.keep()
 	c.current, c.in = &tape.Exchange{Service: c.service}, c.r.current
+	c.count, c.partial = c.count+1, false
 	if c.in != nil && c.in.rejected == "" {
 		c.in.tape.Exchanges = append(c.in.tape.Exchanges, c.current)
 	}
@@ -106,13 +111,17 @@ func (c *conversation) append(to *[]byte, b []byte) {
 	if c.in == c.r.current && c.in.rejected == "" {
 		*to = append(*to, b...)
 		c.in.grow(len(b))
+	} else {
+		c.partial = true
 	}
 }
 
-// keep remembers a completed exchange that happened outside any request.
+// keep remembers a completed exchange that happened outside any request. The first
+// ones of a connection are kept in any case: they set the connection up, and a
+// later request that uses it has to do that again during its replay.
 func (c *conversation) keep() {
 	e := c.current
-	if e == nil || c.in != nil || len(e.Response) == 0 || len(e.Request) > maxBackgroundSize || len(e.Response) > maxBackgroundSize {
+	if e == nil || c.partial || c.in != nil && c.count > setupExchanges || len(e.Response) == 0 || len(e.Request) > maxBackgroundSize || len(e.Response) > maxBackgroundSize {
 		return
 	}
 	c.r.outsideExchanges = remember(c.r.outsideExchanges, e, func(o *tape.Exchange) bool {

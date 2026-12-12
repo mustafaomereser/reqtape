@@ -11,6 +11,7 @@ import (
 	"slices"
 	"strings"
 
+	"replay/internal/pgwire"
 	"replay/internal/tape"
 	"replay/internal/wire"
 )
@@ -186,7 +187,14 @@ func events(list []*tape.Event, f fieldFunc) ([]*tape.Event, error) {
 	out := make([]*tape.Event, len(list))
 	for i, e := range list {
 		n := *e
-		n.Query = sql(e.Query, true, f)
+		if tape.IsPostgres(e.Op) {
+			if err := postgres(&n, f); err != nil {
+				return nil, err
+			}
+			out[i] = &n
+			continue
+		}
+		n.Query = sql(e.Query, mysqlString, true, f)
 		n.SQL = string(n.Query)
 		if len(e.Long) > 0 {
 			return nil, fmt.Errorf("cannot mask streamed statement parameters")
@@ -211,6 +219,19 @@ func events(list []*tape.Event, f fieldFunc) ([]*tape.Event, error) {
 	return out, nil
 }
 
+func postgres(e *tape.Event, f fieldFunc) (err error) {
+	value := func(v []byte) []byte { return cell("", "", v, f) }
+	e.Query = sql(e.Query, postgresString, false, f)
+	e.SQL = string(e.Query)
+	if e.Op == pgwire.Execute {
+		if e.Args, err = pgwire.MapArgs(e.Args, value); err != nil {
+			return err
+		}
+	}
+	e.Response, err = pgwire.MapResponse(e.Response, func(column string, v []byte) []byte { return cell("", column, v, f) }, value)
+	return err
+}
+
 // cell masks a database value, looking inside it when it is a JSON document.
 func cell(table, name string, v []byte, f fieldFunc) []byte {
 	if out, ok := jsonValues(v, func(n string, v []byte) []byte {
@@ -232,20 +253,28 @@ func sqlEscape(v []byte, backslash bool) []byte {
 }
 
 var (
-	sqlString = regexp.MustCompile(`'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*"`)
-	sqlNumber = regexp.MustCompile(`\b\d{6,}\b`)
+	mysqlString = regexp.MustCompile(`'(?:[^'\\]|\\.|'')*'|"(?:[^"\\]|\\.|"")*"`)
+	// Double quotes enclose names there, and backslashes are only special after E.
+	postgresString = regexp.MustCompile(`(?i:\bE)'(?:[^'\\]|\\.|'')*'|'(?:[^']|'')*'`)
+	sqlNumber      = regexp.MustCompile(`\b\d{6,}\b`)
 )
 
 // sql masks the literals of a statement and leaves everything else alone, since a
 // secret may well be spelled like a keyword or a column name.
-func sql(q []byte, backslash bool, f fieldFunc) []byte {
+func sql(q []byte, literal *regexp.Regexp, backslash bool, f fieldFunc) []byte {
 	var out []byte
 	pos := 0
 	between := func(b []byte) {
 		out = append(out, sqlNumber.ReplaceAllFunc(b, func(n []byte) []byte { return f("", "", n) })...)
 	}
-	for _, s := range sqlString.FindAllIndex(q, -1) {
+	for _, s := range literal.FindAllIndex(q, -1) {
 		between(q[pos:s[0]])
+		backslash := backslash
+		if c := q[s[0]]; c == 'E' || c == 'e' {
+			out = append(out, c)
+			s[0]++
+			backslash = true
+		}
 		inner := q[s[0]+1 : s[1]-1]
 		out = append(out, q[s[0]])
 		var resized []byte // masking shortened escapes inside a JSON document

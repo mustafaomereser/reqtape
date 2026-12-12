@@ -22,12 +22,13 @@ import (
 	"testing"
 	"time"
 
+	"replay/internal/proc"
 	"replay/internal/tape"
 )
 
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	l, err := net.Listen("tcp", "127.0.0.1:0")
+	l, err := proc.Reserve()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,6 +79,15 @@ func start(t *testing.T, addr string, env []string, name string, args ...string)
 	return nil
 }
 
+func buildReplay(t *testing.T, tmp string) string {
+	t.Helper()
+	replay := filepath.Join(tmp, "replay.exe")
+	if out, err := exec.Command("go", "build", "-o", replay, "..").CombinedOutput(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	return replay
+}
+
 // setup builds replay and starts a throwaway MariaDB with sample data.
 func setup(t *testing.T) (replay, tmp, db string, stopDB func()) {
 	t.Helper()
@@ -90,10 +100,7 @@ func setup(t *testing.T) (replay, tmp, db string, stopDB func()) {
 		exe = ".exe"
 	}
 	tmp = t.TempDir()
-	replay = filepath.Join(tmp, "replay"+exe)
-	if out, err := exec.Command("go", "build", "-o", replay, "..").CombinedOutput(); err != nil {
-		t.Fatalf("%v\n%s", err, out)
-	}
+	replay = buildReplay(t, tmp)
 	data := filepath.Join(tmp, "data")
 	install := []string{"--datadir=" + data}
 	if runtime.GOOS != "windows" {
@@ -354,6 +361,9 @@ func TestConcurrent(t *testing.T) {
 				}
 				if lookups != 1 {
 					t.Errorf("recording of order %s has %d lookups, want 1", id, lookups)
+					for _, e := range a.Events {
+						t.Logf("  %#x %s %.200q", e.Op, e.SQL, e.Response)
+					}
 				}
 				for _, b := range all[i+1:] {
 					if a.Time.Before(b.Time.Add(time.Duration(b.DurationMS)*time.Millisecond)) &&

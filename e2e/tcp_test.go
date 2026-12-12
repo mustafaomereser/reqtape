@@ -50,7 +50,7 @@ func store(l net.Listener) {
 					return
 				}
 				mu.Lock()
-				switch args[0] {
+				switch strings.ToUpper(args[0]) {
 				case "SET":
 					data[args[1]] = args[2]
 					io.WriteString(conn, "+OK\r\n")
@@ -181,21 +181,31 @@ func TestTCP(t *testing.T) {
 	}
 }
 
-// The same through the command line, with a real app and workers.
+// The same through the command line, with a real app, a real client library and,
+// if REPLAY_REDIS_SERVER names its program, a real Redis.
 func TestTCPCommand(t *testing.T) {
 	replay, tmp, db, stopDB := setup(t)
-	real := listen(t)
-	go store(real)
+	redis, stopRedis := "", func() {}
+	if bin := os.Getenv("REPLAY_REDIS_SERVER"); bin != "" {
+		redis = freeAddr(t)
+		stopRedis = start(t, redis, nil, bin, "--port", port(redis), "--bind", "127.0.0.1", "--save", "", "--dir", tmp)
+	} else {
+		real := listen(t)
+		go store(real)
+		redis, stopRedis = real.Addr().String(), func() { real.Close() }
+	}
 	s := &session{replay: replay, tapes: tmp + "/tapes", front: freeAddr(t), app: freeAddr(t), db: freeAddr(t), out: freeAddr(t)}
 	s.command = languages(t, tmp)["go"]
 	set := []string{"--set", "DB_PORT={mysql_port}", "--set", "APP_PORT={app_port}", "--set", "STORE={redis}"}
-	args := append([]string{"record", "--workers", "2", "--dir", s.tapes, "--listen", s.front, "--db", db, "--tcp", "redis=" + real.Addr().String()}, set...)
+	args := append([]string{"record", "--workers", "1", "--dir", s.tapes, "--listen", s.front, "--db", db, "--tcp", "redis=" + redis}, set...)
 	stop := start(t, s.front, nil, replay, append(append(args, "--"), s.command...)...)
-	s.get(t, "/store", 500)
-	id := s.newest(t, 1)
+	s.get(t, "/store?key=a", 500) // sets the connection up
+	s.newest(t, 1)
+	s.get(t, "/store?key=b", 500)
+	id := s.newest(t, 2)
 	stop()
 	stopDB()
-	real.Close()
+	stopRedis()
 
 	for mode, want := range map[string]string{"": "STILL FAILING", "fixed": "FIXED"} {
 		args := append([]string{"run", "--dir", s.tapes, "--app", s.app, "--db-listen", s.db, "--out-listen", s.out}, set...)

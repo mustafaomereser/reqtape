@@ -3,6 +3,7 @@ package tape
 import (
 	"testing"
 
+	"replay/internal/pgwire"
 	"replay/internal/wire"
 )
 
@@ -23,6 +24,25 @@ func TestMatcher(t *testing.T) {
 	} {
 		m := NewMatcher([]*Event{{Op: wire.ComQuery, Query: []byte(c.recorded)}}, nil)
 		if _, got := m.Next(q(c.asked)); got != c.want {
+			t.Errorf("%q: %v, want %v", c.asked, got, c.want)
+		}
+	}
+}
+
+func TestMatcherPostgres(t *testing.T) {
+	for _, c := range []struct {
+		recorded, asked string
+		want            Kind
+	}{
+		{`INSERT INTO "a" VALUES ('x')`, `INSERT INTO "a" VALUES (E'it\'s')`, Shape},
+		{`INSERT INTO "a" VALUES ('x')`, `INSERT INTO "b" VALUES ('x')`, Assumed},
+		{`SELECT 1`, `INSERT INTO "b" VALUES ('x') RETURNING id`, Missing},
+		{`SELECT 1`, `DEALLOCATE x`, Exact},
+		{`SELECT 1`, `-- ping`, Exact},
+		{`SELECT 1`, "-- note\nSELECT 2", Missing},
+	} {
+		m := NewMatcher([]*Event{{Op: pgwire.Query, Query: []byte(c.recorded)}}, nil)
+		if _, got := m.Next(wire.Command{Op: pgwire.Query, Query: []byte(c.asked)}); got != c.want {
 			t.Errorf("%q: %v, want %v", c.asked, got, c.want)
 		}
 	}

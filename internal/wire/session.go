@@ -3,9 +3,12 @@ package wire
 import (
 	"encoding/binary"
 	"slices"
+
+	"replay/internal/pgwire"
 )
 
-// Command is a client command without its connection-specific statement ID.
+// Command is a client command without its connection-specific statement ID. Op is
+// a MySQL command or a PostgreSQL message type.
 type Command struct {
 	Op     byte
 	Query  []byte // SQL; for statement commands, the prepared SQL
@@ -13,6 +16,15 @@ type Command struct {
 	Long   []byte // parameter data sent ahead with COM_STMT_SEND_LONG_DATA
 	Params int    // number of parameters in Args
 	Stmt   *Stmt  // set for statement commands when known
+}
+
+// Runs reports whether the command executes SQL.
+func (c Command) Runs() bool {
+	switch c.Op {
+	case ComQuery, ComStmtExecute, pgwire.Query, pgwire.Execute:
+		return true
+	}
+	return false
 }
 
 // Stmt is a prepared statement.
