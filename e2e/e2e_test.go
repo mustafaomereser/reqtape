@@ -198,6 +198,15 @@ func TestDatabase(t *testing.T) {
 	}
 	res.Body.Close()
 	ids["duplicate"] = s.newest(t, 4)
+	duplicate, err := tape.Load(s.tapes, ids["duplicate"])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range append(duplicate.Events, &tape.Event{Query: duplicate.Request.Body}) {
+		if all := string(e.Query) + string(bytes.Join(e.Response, nil)); strings.Contains(all, "ada@") || strings.Contains(all, "ada%40") {
+			t.Errorf("the recording contains an email address: %q", all)
+		}
+	}
 
 	// Everything below has to work without the real database.
 	s.stopRec()

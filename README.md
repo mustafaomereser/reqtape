@@ -11,19 +11,21 @@ replay works at the protocol level (HTTP and MySQL), so it does not care what la
 ```sh
 go build .
 
-# 1. Start the recorder. It keeps requests that end in a 5xx response.
-replay record --app 127.0.0.1:8000 --db 127.0.0.1:3306
+# 1. Record. replay starts 4 copies of the app and keeps requests that end in a
+#    5xx response. {app} and {mysql_port} become the addresses the app has to use;
+#    --set passes them in the variables your app reads.
+replay record --db 127.0.0.1:3306 --set DB_PORT={mysql_port} -- php -S {app} -t public
 
-# 2. Start the app with the variables printed by this command,
-#    and its MySQL connection pointed at 127.0.0.1:3307.
-replay env
-
-# 3. Send traffic to 127.0.0.1:8080, then look at what was recorded.
+# 2. Send traffic to 127.0.0.1:8080, then look at what was recorded.
 replay list
 
-# 4. Replay. replay starts the app itself, with the same MySQL address.
-replay run 8f3a12cd -- php -S 127.0.0.1:8000 -t public
+# 3. Replay, with the same command.
+replay run --set DB_PORT={mysql_port} 8f3a12cd -- php -S {app} -t public
 ```
+
+Each copy of the app handles one request at a time. That is how replay knows which query belongs to which request in any language, without plugins. Use `--workers` to change the number of copies.
+
+You can also start the app yourself: run `replay record` without a command, then start the app with the variables printed by `replay env` and MySQL at 127.0.0.1:3307. Requests are then handled one at a time.
 
 | Result | Exit code |
 |---|---|
@@ -44,11 +46,25 @@ To read HTTPS calls, replay creates a certificate authority when it starts. Its 
 
 **Matching.** Reads must be identical, except for dates and times. Writes may differ in their values. A write that was never recorded is assumed to succeed. A read or an API call that was never recorded fails, and the result is reported as incomplete. Everything that was not an exact match is listed in the report.
 
+## Masking
+
+Recordings are masked before they are written to disk:
+
+- fields, headers and database columns whose names suggest credentials or personal data (`password`, `api_key`, `email`, `phone`, `iban`, ...)
+- session cookies and `Authorization` headers
+- email addresses, card numbers, JWTs and password hashes anywhere in text
+
+A value gets the same substitute everywhere in a recording, with the same length and shape, so the recording can still be replayed. A recording that cannot be decoded for masking is not saved.
+
+Add fields with `--mask customers.name,notes`, exclude some with `--keep page_token`, or turn it off with `--no-mask`.
+
+Masking is a best effort, so **treat recordings as confidential anyway**. Plain names, addresses in free text, images and uploaded binary files are not recognized. Masking also changes behavior that depends on the real value, for example checking a password against its hash or verifying a signed token. Such requests may need `--keep`.
+
 ## Limitations
 
-- Requests are processed **one at a time** while recording.
-- Recordings contain cookies, request bodies and database rows **unmasked**. Headers of outbound requests are not stored.
-- An app that calls its own public address during a request will deadlock while being recorded.
+- Copies of the app do not share memory. In-process caches and WebSocket rooms behave as they do behind a load balancer.
+- An app that calls its own public address during a request needs a free worker for it, and deadlocks when there is none.
+- Headers of outbound requests are not stored.
 - Only MySQL and MariaDB are supported. Redis, PostgreSQL, session files, the clock and random values are not recorded.
 - Outbound calls are only captured if the HTTP client honors proxy variables. PHP streams (`file_get_contents`) and Java do not. Node.js needs a version that supports `NODE_USE_ENV_PROXY`. Go on Windows does not trust the generated certificate, and Go never proxies calls to localhost.
 - **Anything else the app sends during a replay is real.** That includes SMTP, raw sockets and the uncaptured clients above. For PHP, `mail()` and URL streams are disabled.

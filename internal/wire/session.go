@@ -1,13 +1,18 @@
 package wire
 
-import "encoding/binary"
+import (
+	"encoding/binary"
+	"slices"
+)
 
 // Command is a client command without its connection-specific statement ID.
 type Command struct {
-	Op    byte
-	Query []byte // SQL; for statement commands, the prepared SQL
-	Args  []byte // raw bound parameters
-	Stmt  *Stmt  // set for statement commands when known
+	Op     byte
+	Query  []byte // SQL; for statement commands, the prepared SQL
+	Args   []byte // execute payload, always including the parameter types
+	Long   []byte // parameter data sent ahead with COM_STMT_SEND_LONG_DATA
+	Params int    // number of parameters in Args
+	Stmt   *Stmt  // set for statement commands when known
 }
 
 // Stmt is a prepared statement.
@@ -15,6 +20,7 @@ type Stmt struct {
 	Query    []byte
 	Response [][]byte // prepare response
 	long     []byte
+	types    []byte // parameter types of the last execution
 }
 
 // Session tracks the prepared statements of one connection.
@@ -41,8 +47,8 @@ func (s *Session) Decode(p []byte) Command {
 		case ComStmtLongData:
 			st.long = append(st.long, p[5:]...)
 		case ComStmtExecute:
-			c.Args = append(st.long, p[5:]...)
-			st.long = nil
+			c.Args, c.Params = st.execute(p[5:])
+			c.Long, st.long = st.long, nil
 		case ComStmtReset:
 			st.long = nil
 		case ComStmtClose:
@@ -54,6 +60,26 @@ func (s *Session) Decode(p []byte) Command {
 		c.Query = p[1:]
 	}
 	return c
+}
+
+// execute adds the parameter types to a payload. Drivers may send them only the
+// first time, which would make equal executions look different.
+func (s *Stmt) execute(p []byte) ([]byte, int) {
+	if len(s.Response[0]) < 9 {
+		return p, 0
+	}
+	n := int(binary.LittleEndian.Uint16(s.Response[0][7:]))
+	flag := 5 + (n+7)/8 // cursor flags, iteration count, NULL bitmap
+	if n == 0 || len(p) <= flag {
+		return p, n
+	}
+	if p[flag] == 1 {
+		if len(p) >= flag+1+2*n {
+			s.types = slices.Clone(p[flag+1 : flag+1+2*n])
+		}
+		return p, n
+	}
+	return slices.Concat(p[:flag], []byte{1}, s.types, p[flag+1:]), n
 }
 
 // Prepared registers the statement of a successful prepare response.

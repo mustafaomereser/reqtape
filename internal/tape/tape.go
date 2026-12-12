@@ -14,7 +14,7 @@ import (
 	"time"
 )
 
-const Version = 1
+const Version = 2
 
 type Tape struct {
 	Version       int       `json:"version"`
@@ -22,6 +22,7 @@ type Tape struct {
 	Time          time.Time `json:"time"`
 	DurationMS    int64     `json:"duration_ms"`
 	ServerVersion string    `json:"server_version"`
+	Masked        bool      `json:"masked"`
 	Request       Request   `json:"request"`
 	Response      Response  `json:"response"`
 	Events        []*Event  `json:"events"`
@@ -40,9 +41,11 @@ type Request struct {
 }
 
 type Response struct {
-	Status int    `json:"status"`
-	SHA256 string `json:"sha256"`
-	Body   []byte `json:"body,omitempty"` // truncated; SHA256 covers all of it
+	Status    int    `json:"status"`
+	Type      string `json:"type,omitempty"`
+	Encoding  string `json:"encoding,omitempty"`
+	Body      []byte `json:"body,omitempty"`
+	Truncated bool   `json:"truncated,omitempty"` // Body is only the beginning
 }
 
 // Call is an outbound HTTP request and its response. Request headers are left
@@ -65,6 +68,8 @@ type Event struct {
 	SQL      string   `json:"sql"` // for humans; matching uses Query
 	Query    []byte   `json:"query"`
 	Args     []byte   `json:"args,omitempty"`
+	Params   int      `json:"params,omitempty"` // number of parameters in Args
+	Long     []byte   `json:"long,omitempty"`   // parameter data sent ahead of the execution
 	Response [][]byte `json:"response"`
 }
 

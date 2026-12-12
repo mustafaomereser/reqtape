@@ -4,15 +4,16 @@ package player
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
 	"context"
-	"crypto/sha256"
 	"encoding/binary"
-	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"reflect"
 	"sync"
 
 	"replay/internal/outbound"
@@ -87,8 +88,7 @@ func (p *Player) Run(ctx context.Context, app string) (*Result, error) {
 	defer p.mu.Unlock()
 	r := p.res
 	r.Status, r.Body = resp.StatusCode, body
-	sum := sha256.Sum256(body)
-	r.SameBody = hex.EncodeToString(sum[:]) == p.tape.Response.SHA256
+	r.SameBody = sameBody(p.tape.Response, body, resp.Header.Get("Content-Encoding"))
 	for _, e := range p.matcher.Remaining() {
 		r.Unused = append(r.Unused, e.SQL)
 	}
@@ -109,6 +109,26 @@ func (p *Player) Run(ctx context.Context, app string) (*Result, error) {
 		r.Verdict = Different
 	}
 	return &r, nil
+}
+
+// sameBody compares a new response body with the recorded one. Masking stores
+// bodies uncompressed and may change how JSON strings are escaped.
+func sameBody(was tape.Response, now []byte, encoding string) bool {
+	if encoding == "gzip" && was.Encoding == "" {
+		if z, err := gzip.NewReader(bytes.NewReader(now)); err == nil {
+			if plain, err := io.ReadAll(z); err == nil {
+				now = plain
+			}
+		}
+	}
+	if was.Truncated {
+		return bytes.HasPrefix(now, was.Body)
+	}
+	if bytes.Equal(now, was.Body) {
+		return true
+	}
+	var a, b any
+	return json.Unmarshal(was.Body, &a) == nil && json.Unmarshal(now, &b) == nil && reflect.DeepEqual(a, b)
 }
 
 // ServeDB is a MySQL server that answers from the recording.

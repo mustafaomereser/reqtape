@@ -49,7 +49,7 @@ func (m *Matcher) Idle(c wire.Command) (*Event, Kind) {
 
 func find(events []*Event, c wire.Command) *Event {
 	for _, e := range events {
-		if e.Op == c.Op && bytes.Equal(e.Query, c.Query) && bytes.Equal(e.Args, c.Args) {
+		if e.Op == c.Op && bytes.Equal(e.Query, c.Query) && bytes.Equal(e.Args, c.Args) && bytes.Equal(e.Long, c.Long) {
 			return e
 		}
 	}
@@ -95,7 +95,7 @@ func (m *Matcher) take(c wire.Command, f func([]byte) []byte, ignoreArgs bool) *
 		if m.used[i] || e.Op != c.Op || !bytes.Equal(f(e.Query), q) {
 			continue
 		}
-		if !ignoreArgs && !bytes.Equal(f(e.Args), a) {
+		if !ignoreArgs && (!bytes.Equal(f(e.Args), a) || !bytes.Equal(e.Long, c.Long)) {
 			continue
 		}
 		m.used[i] = true

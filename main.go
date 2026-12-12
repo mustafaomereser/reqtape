@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"replay/internal/appenv"
+	"replay/internal/mask"
 	"replay/internal/outbound"
 	"replay/internal/player"
 	"replay/internal/proc"
@@ -101,6 +102,10 @@ func expand(values []string, app, mysql string) []string {
 	return out
 }
 
+func commaList(s string) []string {
+	return strings.FieldsFunc(s, func(r rune) bool { return r == ',' || r == ' ' })
+}
+
 func commandArgs(args []string) []string {
 	if len(args) > 0 && args[0] == "--" {
 		return args[1:]
@@ -127,6 +132,9 @@ func record(args []string) error {
 	db := fs.String("db", "127.0.0.1:3306", "address of the real MySQL server")
 	upstreamCA := fs.String("upstream-ca", "", "PEM file with extra CAs to trust for outbound calls")
 	all := fs.Bool("all", false, "keep every request, not only 5xx responses")
+	noMask := fs.Bool("no-mask", false, "store passwords, tokens and personal data as they are")
+	maskFields := fs.String("mask", "", "more fields to mask, comma separated: name or table.column, * allowed")
+	keepFields := fs.String("keep", "", "fields not to mask by name, comma separated")
 	workers := fs.Int("workers", 4, "copies of the app to run, each handling one request at a time; needs cmd")
 	fs.Parse(args)
 	command := commandArgs(fs.Args())
@@ -149,7 +157,13 @@ func record(args []string) error {
 		return err
 	}
 	newRecorder := func() *recorder.Recorder {
-		return &recorder.Recorder{Dir: *c.dir, DB: *db, KeepAll: *all}
+		r := &recorder.Recorder{Dir: *c.dir, DB: *db, KeepAll: *all}
+		if !*noMask {
+			r.Mask = func(t *tape.Tape) (*tape.Tape, error) {
+				return mask.Tape(t, commaList(*maskFields), commaList(*keepFields))
+			}
+		}
+		return r
 	}
 	errc := make(chan error, 1)
 	// serve runs the proxies that belong to one recorder.

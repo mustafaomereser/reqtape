@@ -4,10 +4,7 @@ package recorder
 import (
 	"bufio"
 	"bytes"
-	"crypto/sha256"
-	"encoding/hex"
 	"errors"
-	"hash"
 	"io"
 	"log"
 	"net"
@@ -34,6 +31,8 @@ type Recorder struct {
 	Dir     string
 	DB      string // address of the real database
 	KeepAll bool   // keep every request, not only 5xx
+	// Mask turns a recording into what may be written to disk; nil keeps it as it is.
+	Mask func(*tape.Tape) (*tape.Tape, error)
 
 	// Requests are handled one at a time: for now that is how traffic is
 	// attributed to the right request.
@@ -86,7 +85,7 @@ func (r *Recorder) Handler(app *url.URL) http.Handler {
 			req.Body = io.NopCloser(bytes.NewReader(body))
 		}
 
-		sum := &bodySum{hash: sha256.New()}
+		response := &bodyHead{}
 		proxy := &httputil.ReverseProxy{
 			FlushInterval: -1,
 			Rewrite: func(p *httputil.ProxyRequest) {
@@ -96,10 +95,12 @@ func (r *Recorder) Handler(app *url.URL) http.Handler {
 			},
 			ModifyResponse: func(res *http.Response) error {
 				c.tape.Response.Status = res.StatusCode
+				c.tape.Response.Type = res.Header.Get("Content-Type")
+				c.tape.Response.Encoding = res.Header.Get("Content-Encoding")
 				res.Body = struct {
 					io.Reader
 					io.Closer
-				}{io.TeeReader(res.Body, sum), res.Body}
+				}{io.TeeReader(res.Body, response), res.Body}
 				return nil
 			},
 			ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
@@ -111,12 +112,12 @@ func (r *Recorder) Handler(app *url.URL) http.Handler {
 		r.mu.Lock()
 		r.current = c
 		r.mu.Unlock()
-		defer func() { r.finish(sum) }() // ReverseProxy panics when the client disconnects
+		defer func() { r.finish(response) }() // ReverseProxy panics when the client disconnects
 		proxy.ServeHTTP(w, req)
 	})
 }
 
-func (r *Recorder) finish(sum *bodySum) {
+func (r *Recorder) finish(body *bodyHead) {
 	r.mu.Lock()
 	c := r.current
 	r.current = nil
@@ -128,14 +129,21 @@ func (r *Recorder) finish(sum *bodySum) {
 	t.Background, t.BackgroundCalls = outside, outsideCalls
 	t.DurationMS = time.Since(t.Time).Milliseconds()
 	t.ServerVersion = version
-	t.Response.SHA256 = hex.EncodeToString(sum.hash.Sum(nil))
-	t.Response.Body = sum.head
+	t.Response.Body, t.Response.Truncated = body.head, body.truncated
 	if !r.KeepAll && t.Response.Status < 500 {
 		return
 	}
 	if c.rejected != "" {
 		log.Printf("not recorded: %s %s (%s)", t.Request.Method, t.Request.URI, c.rejected)
 		return
+	}
+	if r.Mask != nil {
+		masked, err := r.Mask(t)
+		if err != nil {
+			log.Printf("not recorded: %s %s (masking: %v)", t.Request.Method, t.Request.URI, err)
+			return
+		}
+		t = masked
 	}
 	if err := tape.Save(r.Dir, t); err != nil {
 		log.Printf("cannot save recording: %v", err)
@@ -166,7 +174,7 @@ func (r *Recorder) add(c *capture, st *wire.Stmt, e *tape.Event, size int) {
 	if c == nil {
 		if size <= maxBackgroundSize {
 			r.outside = remember(r.outside, e, func(o *tape.Event) bool {
-				return o.Op == e.Op && bytes.Equal(o.Query, e.Query) && bytes.Equal(o.Args, e.Args)
+				return o.Op == e.Op && bytes.Equal(o.Query, e.Query) && bytes.Equal(o.Args, e.Args) && bytes.Equal(o.Long, e.Long)
 			})
 		}
 		return
@@ -199,14 +207,16 @@ func remember[T any](list []*T, v *T, same func(*T) bool) []*T {
 	return append(list, v)
 }
 
-type bodySum struct {
-	hash hash.Hash
-	head []byte
+// bodyHead keeps the beginning of a response body.
+type bodyHead struct {
+	head      []byte
+	truncated bool
 }
 
-func (b *bodySum) Write(p []byte) (int, error) {
-	b.hash.Write(p)
-	b.head = append(b.head, p[:min(len(p), maxResponseBody-len(b.head))]...)
+func (b *bodyHead) Write(p []byte) (int, error) {
+	n := min(len(p), maxResponseBody-len(b.head))
+	b.head = append(b.head, p[:n]...)
+	b.truncated = b.truncated || n < len(p)
 	return len(p), nil
 }
 
@@ -261,7 +271,7 @@ func (r *Recorder) proxyDB(client net.Conn) error {
 			continue
 		}
 
-		e := &tape.Event{Op: cmd.Op, SQL: string(cmd.Query), Query: cmd.Query, Args: cmd.Args}
+		e := &tape.Event{Op: cmd.Op, SQL: string(cmd.Query), Query: cmd.Query, Args: cmd.Args, Params: cmd.Params, Long: cmd.Long}
 		size, seq := len(p.Payload), byte(1)
 		err = wire.ReadResponse(sr, cmd.Op, func(q wire.Packet) error {
 			if size += len(q.Payload); size <= maxEventBytes {
