@@ -169,6 +169,11 @@ func record(args []string) error {
 		return errors.New("--tcp needs a command that starts the app")
 	}
 
+	// Registered before any app starts: apps have their own process group, so only
+	// replay gets the signal and has to stop them.
+	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer cancel()
+
 	transport, err := upstream(*upstreamCA, *c.outListen)
 	if err != nil {
 		return err
@@ -222,7 +227,7 @@ func record(args []string) error {
 		list := make([]*proc.Worker, *workers)
 		for i := range list {
 			r := newRecorder()
-			if list[i], err = worker(r, serve, others, *c.dir, command, *c.set); err != nil {
+			if list[i], err = worker(ctx, r, serve, others, *c.dir, command, *c.set); err != nil {
 				return err
 			}
 		}
@@ -238,18 +243,16 @@ func record(args []string) error {
 		s := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 		errc <- s.Serve(l)
 	}()
-	stop := make(chan os.Signal, 1)
-	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
 	select {
 	case err := <-errc:
 		return err
-	case <-stop:
+	case <-ctx.Done():
 		return nil
 	}
 }
 
 // worker prepares one copy of the app on its own free ports.
-func worker(r *recorder.Recorder, serve func(*recorder.Recorder, net.Listener, net.Listener), others map[string]string, dir string, command, set []string) (*proc.Worker, error) {
+func worker(ctx context.Context, r *recorder.Recorder, serve func(*recorder.Recorder, net.Listener, net.Listener), others map[string]string, dir string, command, set []string) (*proc.Worker, error) {
 	dbl, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
@@ -283,7 +286,7 @@ func worker(r *recorder.Recorder, serve func(*recorder.Recorder, net.Listener, n
 		Handler: r.Handler(&url.URL{Scheme: "http", Host: app}),
 		Start: func() (*proc.App, error) {
 			appl.Close()
-			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			ctx, cancel := context.WithTimeout(ctx, time.Minute)
 			defer cancel()
 			return proc.Start(ctx, app, args, env, os.Stdout, os.Stderr)
 		},
@@ -378,7 +381,9 @@ func run(args []string) (int, error) {
 	}
 	command := expand(commandArgs(fs.Args()[1:]), addrs)
 
-	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, *timeout)
 	defer cancel()
 	if len(command) > 0 {
 		outl, err := net.Listen("tcp", *c.outListen)

@@ -18,6 +18,7 @@ import (
 	"runtime"
 	"strings"
 	"sync/atomic"
+	"syscall"
 	"testing"
 	"time"
 
@@ -42,6 +43,7 @@ func start(t *testing.T, addr string, env []string, name string, args ...string)
 	var out bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &out
 	cmd.Env = append(os.Environ(), env...)
+	cmd.WaitDelay = 5 * time.Second
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
@@ -49,8 +51,16 @@ func start(t *testing.T, addr string, env []string, name string, args ...string)
 	stop = func() {
 		if !stopped {
 			stopped = true
-			cmd.Process.Kill()
+			// Windows has no SIGTERM; killing replay there also ends its apps.
+			if cmd.Process.Signal(syscall.SIGTERM) != nil {
+				cmd.Process.Kill()
+			}
+			timer := time.AfterFunc(20*time.Second, func() {
+				t.Errorf("%s did not stop", filepath.Base(name))
+				cmd.Process.Kill()
+			})
 			cmd.Wait()
+			timer.Stop()
 			if t.Failed() {
 				t.Logf("%s:\n%s", filepath.Base(name), out.String())
 			}

@@ -65,6 +65,7 @@ Masking is a best effort, so **treat recordings as confidential anyway**. Plain 
 
 ## Limitations
 
+- On Linux and macOS, killing the recorder with `kill -9` leaves the copies of the app running. Ctrl+C and `kill` stop them.
 - Copies of the app do not share memory. In-process caches and WebSocket rooms behave as they do behind a load balancer.
 - An app that calls its own public address during a request needs a free worker for it, and deadlocks when there is none.
 - Headers of outbound requests are not stored.
