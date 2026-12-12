@@ -13,23 +13,28 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"replay/internal/appenv"
 	"replay/internal/outbound"
 	"replay/internal/player"
+	"replay/internal/proc"
 	"replay/internal/recorder"
 	"replay/internal/tape"
 )
 
 const usage = `Usage:
-  replay record [flags]                  record requests
+  replay record [flags] [-- cmd]         record requests; cmd starts the app
   replay env    [flags]                  print the environment the recorded app needs
   replay list   [--dir .replay]          list recordings
   replay run    [flags] <id> [-- cmd]    replay a recording; cmd starts the app
+
+In cmd and --set, {app}, {app_port}, {mysql} and {mysql_port} are replaced with
+the addresses the app has to use.
 
 Run "replay <command> -h" for flags.
 
@@ -64,10 +69,50 @@ func main() {
 	os.Exit(code)
 }
 
-type common struct{ dir, app, dbListen, outListen *string }
+type common struct {
+	dir, app, dbListen, outListen *string
+	set                           *settings
+}
+
+// settings collects repeated --set KEY=VALUE flags.
+type settings []string
+
+func (s *settings) String() string { return strings.Join(*s, " ") }
+func (s *settings) Set(v string) error {
+	if !strings.Contains(v, "=") {
+		return errors.New("expected KEY=VALUE")
+	}
+	*s = append(*s, v)
+	return nil
+}
+
+// expand fills in the address placeholders of a command line or environment.
+func expand(values []string, app, mysql string) []string {
+	var pairs []string
+	for name, addr := range map[string]string{"app": app, "mysql": mysql} {
+		_, port, _ := net.SplitHostPort(addr)
+		pairs = append(pairs, "{"+name+"}", addr, "{"+name+"_port}", port)
+	}
+	r := strings.NewReplacer(pairs...)
+	out := make([]string, len(values))
+	for i, v := range values {
+		out[i] = r.Replace(v)
+	}
+	return out
+}
+
+func commandArgs(args []string) []string {
+	if len(args) > 0 && args[0] == "--" {
+		return args[1:]
+	}
+	return args
+}
 
 func commonFlags(fs *flag.FlagSet) common {
+	set := &settings{}
+	fs.Var(set, "set", "environment variable for the started app, as KEY=VALUE; repeatable")
 	return common{
+		set:       set,
 		dir:       fs.String("dir", ".replay", "recording directory"),
 		app:       fs.String("app", "127.0.0.1:8000", "address of the app"),
 		dbListen:  fs.String("db-listen", "127.0.0.1:3307", "MySQL address the app connects to"),
@@ -82,7 +127,12 @@ func record(args []string) error {
 	db := fs.String("db", "127.0.0.1:3306", "address of the real MySQL server")
 	upstreamCA := fs.String("upstream-ca", "", "PEM file with extra CAs to trust for outbound calls")
 	all := fs.Bool("all", false, "keep every request, not only 5xx responses")
+	workers := fs.Int("workers", 4, "copies of the app to run, each handling one request at a time; needs cmd")
 	fs.Parse(args)
+	command := commandArgs(fs.Args())
+	if *workers < 1 {
+		return errors.New("--workers must be at least 1")
+	}
 
 	transport, err := upstream(*upstreamCA, *c.outListen)
 	if err != nil {
@@ -98,29 +148,96 @@ func record(args []string) error {
 	if err := appenv.Write(*c.dir, ca.PEM, false); err != nil {
 		return err
 	}
-	dbl, err := net.Listen("tcp", *c.dbListen)
-	if err != nil {
-		return err
+	newRecorder := func() *recorder.Recorder {
+		return &recorder.Recorder{Dir: *c.dir, DB: *db, KeepAll: *all}
 	}
-	outl, err := net.Listen("tcp", *c.outListen)
-	if err != nil {
-		return err
+	errc := make(chan error, 1)
+	// serve runs the proxies that belong to one recorder.
+	serve := func(r *recorder.Recorder, dbl, outl net.Listener) {
+		go func() { errc <- r.ServeDB(dbl) }()
+		go func() { errc <- (&outbound.Proxy{CA: ca, Handler: r.Outbound(transport)}).Serve(outl) }()
 	}
+
 	l, err := net.Listen("tcp", *listen)
 	if err != nil {
 		return err
 	}
-	r := &recorder.Recorder{Dir: *c.dir, DB: *db, KeepAll: *all}
-	fmt.Printf("HTTP      %s -> %s\nMySQL     %s -> %s\nOutbound  %s\n\nStart the app after this, with the variables from \"replay env\".\n\n",
-		*listen, *c.app, *c.dbListen, *db, *c.outListen)
-	errc := make(chan error, 3)
-	go func() { errc <- r.ServeDB(dbl) }()
-	go func() { errc <- (&outbound.Proxy{CA: ca, Handler: r.Outbound(transport)}).Serve(outl) }()
+	var handler http.Handler
+	if len(command) == 0 {
+		dbl, err := net.Listen("tcp", *c.dbListen)
+		if err != nil {
+			return err
+		}
+		outl, err := net.Listen("tcp", *c.outListen)
+		if err != nil {
+			return err
+		}
+		r := newRecorder()
+		serve(r, dbl, outl)
+		handler = r.Handler(&url.URL{Scheme: "http", Host: *c.app})
+		fmt.Printf("HTTP      %s -> %s\nMySQL     %s -> %s\nOutbound  %s\n\nStart the app after this, with the variables from \"replay env\".\n\n",
+			*listen, *c.app, *c.dbListen, *db, *c.outListen)
+	} else {
+		list := make([]*proc.Worker, *workers)
+		for i := range list {
+			r := newRecorder()
+			if list[i], err = worker(r, serve, *c.dir, command, *c.set); err != nil {
+				return err
+			}
+		}
+		pool, err := proc.NewPool(list)
+		if err != nil {
+			return err
+		}
+		defer pool.Close()
+		handler = pool
+		fmt.Printf("HTTP  %s -> %d workers\n", *listen, *workers)
+	}
 	go func() {
-		s := &http.Server{Handler: r.Handler(&url.URL{Scheme: "http", Host: *c.app}), ReadHeaderTimeout: 10 * time.Second}
+		s := &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second}
 		errc <- s.Serve(l)
 	}()
-	return <-errc
+	stop := make(chan os.Signal, 1)
+	signal.Notify(stop, os.Interrupt, syscall.SIGTERM)
+	select {
+	case err := <-errc:
+		return err
+	case <-stop:
+		return nil
+	}
+}
+
+// worker prepares one copy of the app on its own free ports.
+func worker(r *recorder.Recorder, serve func(*recorder.Recorder, net.Listener, net.Listener), dir string, command, set []string) (*proc.Worker, error) {
+	dbl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	outl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	// Reserve a port for the app; it is released just before the app starts.
+	appl, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	app, mysql := appl.Addr().String(), dbl.Addr().String()
+	vars, err := appenv.Vars(dir, outl.Addr().String())
+	if err != nil {
+		return nil, err
+	}
+	serve(r, dbl, outl)
+	env, args := append(vars, expand(set, app, mysql)...), expand(command, app, mysql)
+	return &proc.Worker{
+		Handler: r.Handler(&url.URL{Scheme: "http", Host: app}),
+		Start: func() (*proc.App, error) {
+			appl.Close()
+			ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+			defer cancel()
+			return proc.Start(ctx, app, args, env, os.Stdout, os.Stderr)
+		},
+	}, nil
 }
 
 // upstream is the transport for real outbound calls. It honors proxy variables
@@ -187,10 +304,7 @@ func run(args []string) (int, error) {
 	if fs.NArg() == 0 {
 		return 2, errors.New("recording ID required (see replay list)")
 	}
-	command := fs.Args()[1:]
-	if len(command) > 0 && command[0] == "--" {
-		command = command[1:]
-	}
+	command := expand(commandArgs(fs.Args()[1:]), *c.app, *c.dbListen)
 
 	t, err := tape.Load(*c.dir, fs.Arg(0))
 	if err != nil {
@@ -226,11 +340,12 @@ func run(args []string) (int, error) {
 		if err != nil {
 			return 2, err
 		}
-		stop, err := startApp(ctx, *c.app, command, append(vars, "REPLAY=1"))
+		env := append(append(vars, "REPLAY=1"), expand(*c.set, *c.app, *c.dbListen)...)
+		app, err := proc.Start(ctx, *c.app, command, env, nil, os.Stderr)
 		if err != nil {
 			return 2, err
 		}
-		defer stop()
+		defer app.Stop()
 	} else if len(t.Calls) > 0 {
 		fmt.Fprintln(os.Stderr, "warning: replay did not start the app, so its outbound calls may reach the real services")
 	}
@@ -239,37 +354,6 @@ func run(args []string) (int, error) {
 		return 2, err
 	}
 	return report(t, res), nil
-}
-
-// startApp starts the app and waits until its port is open.
-func startApp(ctx context.Context, addr string, command, env []string) (func(), error) {
-	if c, err := net.DialTimeout("tcp", addr, 300*time.Millisecond); err == nil {
-		c.Close()
-		return nil, fmt.Errorf("%s is already in use; another app would be tested instead", addr)
-	}
-	cmd := exec.Command(command[0], command[1:]...)
-	cmd.Stderr = os.Stderr
-	cmd.Env = append(os.Environ(), env...)
-	if err := cmd.Start(); err != nil {
-		return nil, err
-	}
-	exited := make(chan struct{})
-	go func() { cmd.Wait(); close(exited) }()
-	stop := func() { cmd.Process.Kill(); <-exited }
-	for {
-		if c, err := net.DialTimeout("tcp", addr, 300*time.Millisecond); err == nil {
-			c.Close()
-			return stop, nil
-		}
-		select {
-		case <-exited:
-			return nil, errors.New("the app exited before it started listening")
-		case <-ctx.Done():
-			stop()
-			return nil, fmt.Errorf("the app did not open %s", addr)
-		case <-time.After(50 * time.Millisecond):
-		}
-	}
 }
 
 func report(t *tape.Tape, r *player.Result) int {

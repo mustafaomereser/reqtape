@@ -273,6 +273,81 @@ func TestLanguages(t *testing.T) {
 	}
 }
 
+// Parallel requests must not leak into each other's recordings.
+func TestConcurrent(t *testing.T) {
+	replay, tmp, db, _ := setup(t)
+	for name, command := range languages(t, tmp) {
+		t.Run(name, func(t *testing.T) {
+			front, tapes := freeAddr(t), filepath.Join(tmp, "parallel-"+name)
+			args := []string{"record", "--all", "--workers", "4", "--dir", tapes, "--listen", front, "--db", db,
+				"--set", "DB_PORT={mysql_port}", "--set", "APP_PORT={app_port}", "--"}
+			stop := start(t, front, nil, replay, append(args, command...)...)
+			const n = 40
+			errs := make(chan error, n)
+			for i := range n {
+				go func() {
+					id, want := i%2+1, []int{200, 500}[i%2]
+					res, err := http.Get(fmt.Sprintf("http://%s/order?id=%d&n=%d", front, id, i))
+					if err == nil {
+						res.Body.Close()
+						if res.StatusCode != want {
+							err = fmt.Errorf("id %d: got %d, want %d", id, res.StatusCode, want)
+						}
+					}
+					errs <- err
+				}()
+			}
+			for range n {
+				if err := <-errs; err != nil {
+					t.Fatal(err)
+				}
+			}
+			var all []*tape.Tape
+			for range 50 {
+				if all, _ = tape.List(tapes); len(all) == n {
+					break
+				}
+				time.Sleep(50 * time.Millisecond)
+			}
+			stop()
+			if len(all) != n {
+				t.Fatalf("%d recordings, want %d", len(all), n)
+			}
+			overlaps := 0
+			for i, a := range all {
+				u, _ := url.Parse(a.Request.URI)
+				id, lookups := u.Query().Get("id"), 0
+				for _, e := range a.Events {
+					if !strings.Contains(e.SQL, "WHERE o.id") || e.Op != mysqlExecute && e.Op != mysqlQuery {
+						continue
+					}
+					lookups++
+					if !bytes.HasSuffix(e.Args, []byte(id)) && !strings.HasSuffix(e.SQL, "'"+id+"'") {
+						t.Errorf("recording of order %s contains a query for another order: %s %q", id, e.SQL, e.Args)
+					}
+				}
+				if lookups != 1 {
+					t.Errorf("recording of order %s has %d lookups, want 1", id, lookups)
+				}
+				for _, b := range all[i+1:] {
+					if a.Time.Before(b.Time.Add(time.Duration(b.DurationMS)*time.Millisecond)) &&
+						b.Time.Before(a.Time.Add(time.Duration(a.DurationMS)*time.Millisecond)) {
+						overlaps++
+					}
+				}
+			}
+			if overlaps == 0 {
+				t.Error("no two requests ran at the same time")
+			}
+		})
+	}
+}
+
+const (
+	mysqlQuery   = 0x03
+	mysqlExecute = 0x17
+)
+
 // The app talks to example.com, which a proxy in front of the recorder maps to a
 // local server. Replays must never reach that server.
 func TestOutboundLanguages(t *testing.T) {
