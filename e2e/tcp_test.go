@@ -11,6 +11,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -194,26 +195,38 @@ func TestTCPCommand(t *testing.T) {
 		go store(real)
 		redis, stopRedis = real.Addr().String(), func() { real.Close() }
 	}
-	s := &session{replay: replay, tapes: tmp + "/tapes", front: freeAddr(t), app: freeAddr(t), db: freeAddr(t), out: freeAddr(t)}
-	s.command = languages(t, tmp)["go"]
 	set := []string{"--set", "DB_PORT={mysql_port}", "--set", "APP_PORT={app_port}", "--set", "STORE={redis}"}
-	args := append([]string{"record", "--workers", "1", "--dir", s.tapes, "--listen", s.front, "--db", db, "--tcp", "redis=" + redis}, set...)
-	stop := start(t, s.front, nil, replay, append(append(args, "--"), s.command...)...)
-	s.get(t, "/store?key=a", 500) // sets the connection up
-	s.newest(t, 1)
-	s.get(t, "/store?key=b", 500)
-	id := s.newest(t, 2)
-	stop()
+	sessions, ids := map[string]*session{}, map[string]string{}
+	for name, command := range languages(t, tmp) {
+		if name == "php" && exec.Command("php", "-r", "exit(class_exists('Redis') ? 0 : 1);").Run() != nil {
+			t.Log("php skipped: the redis extension is not installed")
+			continue
+		}
+		s := &session{replay: replay, tapes: filepath.Join(tmp, "tapes-"+name), front: freeAddr(t), command: command}
+		args := append([]string{"record", "--workers", "1", "--dir", s.tapes, "--listen", s.front, "--db", db, "--tcp", "redis=" + redis}, set...)
+		stop := start(t, s.front, nil, replay, append(append(args, "--"), command...)...)
+		s.get(t, "/store?key=a", 500) // some clients connect here and keep the connection
+		s.newest(t, 1)
+		s.get(t, "/store?key=b", 500)
+		ids[name] = s.newest(t, 2)
+		stop()
+		sessions[name] = s
+	}
 	stopDB()
 	stopRedis()
 
-	for mode, want := range map[string]string{"": "STILL FAILING", "fixed": "FIXED"} {
-		args := append([]string{"run", "--dir", s.tapes, "--app", s.app, "--db-listen", s.db, "--out-listen", s.out}, set...)
-		cmd := exec.Command(replay, append(append(args, id, "--"), s.command...)...)
-		cmd.Env = append(os.Environ(), "DEMO_MODE="+mode)
-		out, _ := cmd.CombinedOutput()
-		if !strings.Contains(string(out), "\n"+want) {
-			t.Errorf("mode %q: want %s\n%s", mode, want, out)
-		}
+	for name, s := range sessions {
+		t.Run(name, func(t *testing.T) {
+			for mode, want := range map[string]string{"": "STILL FAILING", "fixed": "FIXED"} {
+				args := append([]string{"run", "--dir", s.tapes, "--app", freeAddr(t), "--db-listen", freeAddr(t), "--out-listen", freeAddr(t)}, set...)
+				cmd := exec.Command(replay, append(append(args, ids[name], "--"), s.command...)...)
+				cmd.Env = append(os.Environ(), "DEMO_MODE="+mode)
+				out, _ := cmd.CombinedOutput()
+				t.Logf("\n%s", out)
+				if !strings.Contains(string(out), "\n"+want) {
+					t.Errorf("mode %q: want %s", mode, want)
+				}
+			}
+		})
 	}
 }

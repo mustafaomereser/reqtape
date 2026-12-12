@@ -17,7 +17,7 @@ jobs:
       - name: Install databases and sample app dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq mariadb-server postgresql redis-server php-cli php-mysql php-pgsql php-curl
+          sudo apt-get install -yq mariadb-server postgresql redis-server php-cli php-mysql php-pgsql php-redis php-curl
           sudo systemctl stop mariadb || true
           # Ubuntu confines the packaged server to its own data directory.
           sudo aa-remove-unknown || true

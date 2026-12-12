@@ -1,6 +1,6 @@
 // Uses a connection pool with cached prepared statements.
 const http = require('http'), mysql = require('mysql2/promise');
-const { DB_PORT, APP_PORT, API_URL, DEMO_MODE } = process.env;
+const { DB_PORT, APP_PORT, API_URL, STORE, DEMO_MODE } = process.env;
 const fixed = DEMO_MODE === 'fixed';
 const pool = mysql.createPool({ host: '127.0.0.1', port: +DB_PORT, user: 'root', database: 'demo', connectionLimit: 1 });
 
@@ -12,6 +12,12 @@ async function order(id) {
   return { who, note };
 }
 
+let redis; // connected at startup
+async function store(key) {
+  const value = await redis.get(key);
+  return (fixed ? value ?? 'default' : value).toUpperCase();
+}
+
 async function pay() {
   const res = await fetch(API_URL + '/charge', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"amount":5}' });
   const { charge } = await res.json();
@@ -20,6 +26,11 @@ async function pay() {
 
 async function start() {
   await pool.query('SELECT VERSION()');
+  if (STORE) {
+    redis = require('redis').createClient({ url: 'redis://' + STORE });
+    redis.on('error', (e) => console.error('redis:', e.message));
+    await redis.connect();
+  }
   if (API_URL) {
     const res = await fetch(API_URL + '/config');
     if (!res.ok) throw new Error('config: ' + res.status);
@@ -27,7 +38,8 @@ async function start() {
   http.createServer(async (req, res) => {
     try {
       const url = new URL(req.url, 'http://x');
-      res.end(JSON.stringify(url.pathname === '/pay' ? await pay() : await order(url.searchParams.get('id'))));
+      const { pathname, searchParams: q } = url;
+      res.end(JSON.stringify(pathname === '/pay' ? await pay() : pathname === '/store' ? await store(q.get('key')) : await order(q.get('id'))));
     } catch (e) {
       console.error(e.message, e.cause ?? '');
       res.statusCode = 500;

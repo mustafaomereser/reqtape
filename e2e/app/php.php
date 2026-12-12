@@ -41,6 +41,13 @@ switch (parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH)) {
         do { foreach ($db->store_result() as $row) $n += strlen(json_encode($row)); } while ($db->more_results() && $db->next_result());
         echo $n;
         break;
+    case '/store':
+        [$host, $port] = explode(':', getenv('STORE'));
+        $redis = new Redis();
+        $redis->connect($host, (int) $port);
+        $value = $redis->get($_GET['key']);
+        echo upper($mode === 'fixed' && $value === false ? 'default' : ($value === false ? null : $value));
+        break;
     case '/pay':
         $c = curl_init(getenv('API_URL') . '/charge');
         curl_setopt_array($c, [CURLOPT_RETURNTRANSFER => true, CURLOPT_POSTFIELDS => '{"amount":5}', CURLOPT_HTTPHEADER => ['Content-Type: application/json']]);
