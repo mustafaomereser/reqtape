@@ -19,8 +19,13 @@ type App struct {
 
 // Start runs command and waits until addr accepts connections.
 func Start(ctx context.Context, addr string, command, env []string, stdout, stderr io.Writer) (*App, error) {
-	if open(addr) {
-		return nil, fmt.Errorf("%s is already in use; another app would be used instead", addr)
+	// A port that was just released can stay open for a moment: a process that is
+	// being started at the same time holds a copy of it until it is running.
+	for i := 0; open(addr); i++ {
+		if i == 20 {
+			return nil, fmt.Errorf("%s is already in use; another app would be used instead", addr)
+		}
+		time.Sleep(50 * time.Millisecond)
 	}
 	cmd := exec.Command(command[0], command[1:]...)
 	cmd.Stdout, cmd.Stderr = stdout, stderr
