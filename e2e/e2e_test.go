@@ -94,7 +94,7 @@ func setup(t *testing.T) (replay, tmp, db string, stopDB func()) {
 	}
 	db = freeAddr(t)
 	stopDB = start(t, db, nil, filepath.Join(bin, "mysqld"+exe), "--no-defaults", "--datadir="+data,
-		"--port="+port(db), "--bind-address=127.0.0.1", "--max-allowed-packet=64M", "--innodb-log-file-size=256M")
+		"--port="+port(db), "--bind-address=127.0.0.1", "--socket="+filepath.Join(tmp, "db.sock"), "--max-allowed-packet=64M", "--innodb-log-file-size=256M")
 	client := []string{"--no-defaults", "-h127.0.0.1", "-P" + port(db), "-uroot", "--default-character-set=utf8mb4"}
 	for range 100 { // the port may be open before the server is ready
 		if exec.Command(filepath.Join(bin, "mysql"+exe), append(client, "-e", "SELECT 1")...).Run() == nil {
