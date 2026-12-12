@@ -9,12 +9,14 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"net/url"
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -35,7 +37,7 @@ const usage = `Usage:
   replay run    [flags] <id> [-- cmd]    replay a recording; cmd starts the app
 
 In cmd and --set, {app}, {app_port}, {mysql} and {mysql_port} are replaced with
-the addresses the app has to use.
+the addresses the app has to use. --tcp NAME=... adds {NAME} and {NAME_port}.
 
 Run "replay <command> -h" for flags.
 
@@ -88,9 +90,9 @@ func (s *settings) Set(v string) error {
 }
 
 // expand fills in the address placeholders of a command line or environment.
-func expand(values []string, app, mysql string) []string {
+func expand(values []string, addrs map[string]string) []string {
 	var pairs []string
-	for name, addr := range map[string]string{"app": app, "mysql": mysql} {
+	for name, addr := range addrs {
 		_, port, _ := net.SplitHostPort(addr)
 		pairs = append(pairs, "{"+name+"}", addr, "{"+name+"_port}", port)
 	}
@@ -100,6 +102,22 @@ func expand(values []string, app, mysql string) []string {
 		out[i] = r.Replace(v)
 	}
 	return out
+}
+
+// services parses repeated --tcp NAME=ADDRESS flags.
+func services(list []string) (map[string]string, error) {
+	out := map[string]string{}
+	for _, v := range list {
+		name, addr, _ := strings.Cut(v, "=")
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			return nil, fmt.Errorf("--tcp %s: %w", v, err)
+		}
+		if name == "" || name == "app" || name == "mysql" || out[name] != "" {
+			return nil, fmt.Errorf("--tcp %s: the name is taken", v)
+		}
+		out[name] = addr
+	}
+	return out, nil
 }
 
 func commaList(s string) []string {
@@ -135,11 +153,20 @@ func record(args []string) error {
 	noMask := fs.Bool("no-mask", false, "store passwords, tokens and personal data as they are")
 	maskFields := fs.String("mask", "", "more fields to mask, comma separated: name or table.column, * allowed")
 	keepFields := fs.String("keep", "", "fields not to mask by name, comma separated")
+	tcp := &settings{}
+	fs.Var(tcp, "tcp", "another service to record, as NAME=HOST:PORT, e.g. redis=127.0.0.1:6379; repeatable, needs cmd")
 	workers := fs.Int("workers", 4, "copies of the app to run, each handling one request at a time; needs cmd")
 	fs.Parse(args)
 	command := commandArgs(fs.Args())
 	if *workers < 1 {
 		return errors.New("--workers must be at least 1")
+	}
+	others, err := services(*tcp)
+	if err != nil {
+		return err
+	}
+	if len(others) > 0 && len(command) == 0 {
+		return errors.New("--tcp needs a command that starts the app")
 	}
 
 	transport, err := upstream(*upstreamCA, *c.outListen)
@@ -157,7 +184,7 @@ func record(args []string) error {
 		return err
 	}
 	newRecorder := func() *recorder.Recorder {
-		r := &recorder.Recorder{Dir: *c.dir, DB: *db, KeepAll: *all}
+		r := &recorder.Recorder{Dir: *c.dir, DB: *db, KeepAll: *all, Services: slices.Sorted(maps.Keys(others))}
 		if !*noMask {
 			r.Mask = func(t *tape.Tape) (*tape.Tape, error) {
 				return mask.Tape(t, commaList(*maskFields), commaList(*keepFields))
@@ -195,7 +222,7 @@ func record(args []string) error {
 		list := make([]*proc.Worker, *workers)
 		for i := range list {
 			r := newRecorder()
-			if list[i], err = worker(r, serve, *c.dir, command, *c.set); err != nil {
+			if list[i], err = worker(r, serve, others, *c.dir, command, *c.set); err != nil {
 				return err
 			}
 		}
@@ -222,7 +249,7 @@ func record(args []string) error {
 }
 
 // worker prepares one copy of the app on its own free ports.
-func worker(r *recorder.Recorder, serve func(*recorder.Recorder, net.Listener, net.Listener), dir string, command, set []string) (*proc.Worker, error) {
+func worker(r *recorder.Recorder, serve func(*recorder.Recorder, net.Listener, net.Listener), others map[string]string, dir string, command, set []string) (*proc.Worker, error) {
 	dbl, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		return nil, err
@@ -236,13 +263,22 @@ func worker(r *recorder.Recorder, serve func(*recorder.Recorder, net.Listener, n
 	if err != nil {
 		return nil, err
 	}
-	app, mysql := appl.Addr().String(), dbl.Addr().String()
+	app := appl.Addr().String()
+	addrs := map[string]string{"app": app, "mysql": dbl.Addr().String()}
+	for name, upstream := range others {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return nil, err
+		}
+		addrs[name] = l.Addr().String()
+		go r.ServeTCP(l, name, upstream)
+	}
 	vars, err := appenv.Vars(dir, outl.Addr().String())
 	if err != nil {
 		return nil, err
 	}
 	serve(r, dbl, outl)
-	env, args := append(vars, expand(set, app, mysql)...), expand(command, app, mysql)
+	env, args := append(vars, expand(set, addrs)...), expand(command, addrs)
 	return &proc.Worker{
 		Handler: r.Handler(&url.URL{Scheme: "http", Host: app}),
 		Start: func() (*proc.App, error) {
@@ -318,7 +354,6 @@ func run(args []string) (int, error) {
 	if fs.NArg() == 0 {
 		return 2, errors.New("recording ID required (see replay list)")
 	}
-	command := expand(commandArgs(fs.Args()[1:]), *c.app, *c.dbListen)
 
 	t, err := tape.Load(*c.dir, fs.Arg(0))
 	if err != nil {
@@ -331,6 +366,17 @@ func run(args []string) (int, error) {
 	defer l.Close()
 	p := player.New(t)
 	go p.ServeDB(l)
+	addrs := map[string]string{"app": *c.app, "mysql": *c.dbListen}
+	for _, name := range t.Services {
+		l, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			return 2, err
+		}
+		defer l.Close()
+		addrs[name] = l.Addr().String()
+		go p.ServeTCP(l, name)
+	}
+	command := expand(commandArgs(fs.Args()[1:]), addrs)
 
 	ctx, cancel := context.WithTimeout(context.Background(), *timeout)
 	defer cancel()
@@ -354,7 +400,7 @@ func run(args []string) (int, error) {
 		if err != nil {
 			return 2, err
 		}
-		env := append(append(vars, "REPLAY=1"), expand(*c.set, *c.app, *c.dbListen)...)
+		env := append(append(vars, "REPLAY=1"), expand(*c.set, addrs)...)
 		app, err := proc.Start(ctx, *c.app, command, env, nil, os.Stderr)
 		if err != nil {
 			return 2, err

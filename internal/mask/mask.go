@@ -65,8 +65,11 @@ func (m *masker) tape(t *tape.Tape, f fieldFunc) (*tape.Tape, error) {
 	if out.Events, err = events(t.Events, f); err != nil {
 		return nil, err
 	}
-	out.Background, err = events(t.Background, f)
-	return &out, err
+	if out.Background, err = events(t.Background, f); err != nil {
+		return nil, err
+	}
+	out.Exchanges, out.BackgroundExchanges = exchanges(t.Exchanges, f), exchanges(t.BackgroundExchanges, f)
+	return &out, nil
 }
 
 func (m *masker) calls(list []*tape.Call, visit visitor) ([]*tape.Call, error) {
@@ -93,6 +96,16 @@ func (m *masker) calls(list []*tape.Call, visit visitor) ([]*tape.Call, error) {
 		out[i] = &n
 	}
 	return out, nil
+}
+
+// exchanges masks known secrets and patterns only. The result has the same length,
+// so length prefixes of the unknown protocol stay valid.
+func exchanges(list []*tape.Exchange, f fieldFunc) []*tape.Exchange {
+	out := make([]*tape.Exchange, len(list))
+	for i, e := range list {
+		out[i] = &tape.Exchange{Service: e.Service, Request: f("", "", e.Request), Response: f("", "", e.Response)}
+	}
+	return out
 }
 
 func decode(b []byte, encoding string) ([]byte, error) {

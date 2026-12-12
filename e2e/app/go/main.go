@@ -2,10 +2,13 @@
 package main
 
 import (
+	"bufio"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -59,6 +62,25 @@ func main() {
 			return "DECLINED", nil
 		}
 		return strings.ToUpper(answer.Charge.ID), nil
+	}))
+	// Reads a value from a Redis-like store over a plain connection.
+	http.HandleFunc("/store", handle(func(*http.Request) (any, error) {
+		conn, err := net.Dial("tcp", os.Getenv("STORE"))
+		if err != nil {
+			return nil, err
+		}
+		defer conn.Close()
+		if _, err := io.WriteString(conn, "*2\r\n$3\r\nGET\r\n$7\r\nnothing\r\n"); err != nil {
+			return nil, err
+		}
+		answer, err := bufio.NewReader(conn).ReadString('\n')
+		if err != nil {
+			return nil, err
+		}
+		if strings.HasPrefix(answer, "$-1") && !fixed {
+			return nil, errors.New("value is missing")
+		}
+		return "default", nil
 	}))
 	log.Fatal(http.ListenAndServe("127.0.0.1:"+os.Getenv("APP_PORT"), nil))
 }

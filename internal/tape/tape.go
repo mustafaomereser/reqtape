@@ -17,19 +17,22 @@ import (
 const Version = 2
 
 type Tape struct {
-	Version       int       `json:"version"`
-	ID            string    `json:"id"`
-	Time          time.Time `json:"time"`
-	DurationMS    int64     `json:"duration_ms"`
-	ServerVersion string    `json:"server_version"`
-	Masked        bool      `json:"masked"`
-	Request       Request   `json:"request"`
-	Response      Response  `json:"response"`
-	Events        []*Event  `json:"events"`
-	Calls         []*Call   `json:"calls,omitempty"`
+	Version       int         `json:"version"`
+	ID            string      `json:"id"`
+	Time          time.Time   `json:"time"`
+	DurationMS    int64       `json:"duration_ms"`
+	ServerVersion string      `json:"server_version"`
+	Masked        bool        `json:"masked"`
+	Request       Request     `json:"request"`
+	Response      Response    `json:"response"`
+	Events        []*Event    `json:"events"`
+	Calls         []*Call     `json:"calls,omitempty"`
+	Services      []string    `json:"services,omitempty"` // names used in Exchanges
+	Exchanges     []*Exchange `json:"exchanges,omitempty"`
 	// Background traffic ran outside any request (app startup, pool checks).
-	Background      []*Event `json:"background,omitempty"`
-	BackgroundCalls []*Call  `json:"background_calls,omitempty"`
+	Background          []*Event    `json:"background,omitempty"`
+	BackgroundCalls     []*Call     `json:"background_calls,omitempty"`
+	BackgroundExchanges []*Exchange `json:"background_exchanges,omitempty"`
 }
 
 type Request struct {

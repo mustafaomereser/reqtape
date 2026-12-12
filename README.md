@@ -40,9 +40,12 @@ You can also start the app yourself: run `replay record` without a command, then
 |---|---|---|
 | Incoming request | reverse proxy in front of the app | sent again by replay |
 | MySQL | proxy in front of the database | fake server that answers from the recording |
+| Other TCP services | proxy per service, see below | fake service that answers from the recording |
 | Outbound HTTP(S) | proxy set through environment variables | same proxy, answering from the recording |
 
 To read HTTPS calls, replay creates a certificate authority when it starts. Its key is never written to disk. It is trusted only by apps started with the variables from `replay env`. Restart the app whenever you restart the recorder.
+
+**Other services.** `--tcp redis=127.0.0.1:6379` records any service whose clients send a request and wait for the answer, without knowing its protocol. Pass its address to the app with `--set REDIS_PORT={redis_port}`. The bytes sent during a replay must be the same as in the recording. This is tested with a server that speaks the Redis protocol, not yet with real Redis. It cannot work for services whose login or requests contain random values, such as PostgreSQL with a password or MongoDB. Services with an HTTP API, such as Elasticsearch and S3, are covered as outbound calls.
 
 **Matching.** Reads must be identical, except for dates and times. Writes may differ in their values. A write that was never recorded is assumed to succeed. A read or an API call that was never recorded fails, and the result is reported as incomplete. Everything that was not an exact match is listed in the report.
 
@@ -65,7 +68,7 @@ Masking is a best effort, so **treat recordings as confidential anyway**. Plain 
 - Copies of the app do not share memory. In-process caches and WebSocket rooms behave as they do behind a load balancer.
 - An app that calls its own public address during a request needs a free worker for it, and deadlocks when there is none.
 - Headers of outbound requests are not stored.
-- Only MySQL and MariaDB are supported. Redis, PostgreSQL, session files, the clock and random values are not recorded.
+- PostgreSQL and MongoDB are not supported yet. Local files, such as PHP session files, the clock and random values are not recorded either.
 - Outbound calls are only captured if the HTTP client honors proxy variables. PHP streams (`file_get_contents`) and Java do not. Node.js needs a version that supports `NODE_USE_ENV_PROXY`. Go on Windows does not trust the generated certificate, and Go never proxies calls to localhost.
 - **Anything else the app sends during a replay is real.** That includes SMTP, raw sockets and the uncaptured clients above. For PHP, `mail()` and URL streams are disabled.
 - MySQL servers that require SSL, `LOAD DATA LOCAL` and WebSockets are not supported.

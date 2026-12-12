@@ -28,9 +28,10 @@ const (
 )
 
 type Recorder struct {
-	Dir     string
-	DB      string // address of the real database
-	KeepAll bool   // keep every request, not only 5xx
+	Dir      string
+	DB       string   // address of the real database
+	KeepAll  bool     // keep every request, not only 5xx
+	Services []string // names passed to ServeTCP
 	// Mask turns a recording into what may be written to disk; nil keeps it as it is.
 	Mask func(*tape.Tape) (*tape.Tape, error)
 
@@ -38,11 +39,12 @@ type Recorder struct {
 	// attributed to the right request.
 	serial sync.Mutex
 
-	mu           sync.Mutex
-	current      *capture
-	version      string
-	outside      []*tape.Event
-	outsideCalls []*tape.Call
+	mu               sync.Mutex
+	current          *capture
+	version          string
+	outside          []*tape.Event
+	outsideCalls     []*tape.Call
+	outsideExchanges []*tape.Exchange
 }
 
 type capture struct {
@@ -55,7 +57,7 @@ type capture struct {
 func (c *capture) grow(n int) {
 	if c.size += n; c.size > maxEventBytes && c.rejected == "" {
 		c.rejected = "recorded traffic too large"
-		c.tape.Events, c.tape.Calls = nil, nil
+		c.tape.Events, c.tape.Calls, c.tape.Exchanges = nil, nil, nil
 	}
 }
 
@@ -123,10 +125,12 @@ func (r *Recorder) finish(body *bodyHead) {
 	r.current = nil
 	version := r.version
 	outside, outsideCalls := slices.Clone(r.outside), slices.Clone(r.outsideCalls)
+	outsideExchanges := slices.Clone(r.outsideExchanges)
 	r.mu.Unlock()
 
 	t := c.tape
-	t.Background, t.BackgroundCalls = outside, outsideCalls
+	t.Background, t.BackgroundCalls, t.BackgroundExchanges = outside, outsideCalls, outsideExchanges
+	t.Services = r.Services
 	t.DurationMS = time.Since(t.Time).Milliseconds()
 	t.ServerVersion = version
 	t.Response.Body, t.Response.Truncated = body.head, body.truncated
@@ -149,7 +153,7 @@ func (r *Recorder) finish(body *bodyHead) {
 		log.Printf("cannot save recording: %v", err)
 		return
 	}
-	log.Printf("recorded: %s  %d  %s %s  (%d database events, %d outbound calls)", t.ID, t.Response.Status, t.Request.Method, t.Request.URI, len(t.Events), len(t.Calls))
+	log.Printf("recorded: %s  %d  %s %s  (%d database events, %d outbound calls, %d other exchanges)", t.ID, t.Response.Status, t.Request.Method, t.Request.URI, len(t.Events), len(t.Calls), len(t.Exchanges))
 }
 
 func (r *Recorder) reject(why string) {

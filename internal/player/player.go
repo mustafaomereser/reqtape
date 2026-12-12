@@ -47,6 +47,7 @@ type Player struct {
 	tape    *tape.Tape
 	matcher *tape.Matcher
 	calls   *tape.CallMatcher
+	streams []*tape.ExchangeMatcher
 	mu      sync.Mutex
 	active  bool // the request was sent; earlier traffic belongs to app startup
 	res     Result
@@ -94,6 +95,11 @@ func (p *Player) Run(ctx context.Context, app string) (*Result, error) {
 	}
 	for _, c := range p.calls.Remaining() {
 		r.Unused = append(r.Unused, c.String())
+	}
+	for _, m := range p.streams {
+		for _, e := range m.Remaining() {
+			r.Unused = append(r.Unused, describe(e.Service, e.Request))
+		}
 	}
 	was, now := p.tape.Response.Status, r.Status
 	switch {
