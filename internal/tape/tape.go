@@ -1,4 +1,4 @@
-// Package tape bir isteğin kaydını, diskteki halini ve oynatma sırasındaki eşleştirmeyi içerir.
+// Package tape holds a recorded request, its on-disk form and the matching done during replay.
 package tape
 
 import (
@@ -25,8 +25,10 @@ type Tape struct {
 	Request       Request   `json:"request"`
 	Response      Response  `json:"response"`
 	Events        []*Event  `json:"events"`
-	// Background istek dışında çalışan sorgulardır (açılış, havuz kontrolü).
-	Background []*Event `json:"background,omitempty"`
+	Calls         []*Call   `json:"calls,omitempty"`
+	// Background traffic ran outside any request (app startup, pool checks).
+	Background      []*Event `json:"background,omitempty"`
+	BackgroundCalls []*Call  `json:"background_calls,omitempty"`
 }
 
 type Request struct {
@@ -40,13 +42,27 @@ type Request struct {
 type Response struct {
 	Status int    `json:"status"`
 	SHA256 string `json:"sha256"`
-	Body   []byte `json:"body,omitempty"` // yalnızca baş kısmı
+	Body   []byte `json:"body,omitempty"` // truncated; SHA256 covers all of it
 }
 
-// Event bir veritabanı komutu ve cevabıdır.
+// Call is an outbound HTTP request and its response. Request headers are left
+// out on purpose: matching does not need them and they usually carry API keys.
+type Call struct {
+	Method      string      `json:"method"`
+	URL         string      `json:"url"`
+	RequestBody []byte      `json:"request_body,omitempty"`
+	Status      int         `json:"status,omitempty"`
+	Header      http.Header `json:"header,omitempty"`
+	Body        []byte      `json:"body,omitempty"`
+	Error       string      `json:"error,omitempty"` // connection failed or was cut short
+}
+
+func (c *Call) String() string { return c.Method + " " + c.URL }
+
+// Event is a database command and its response.
 type Event struct {
 	Op       byte     `json:"op"`
-	SQL      string   `json:"sql"` // insan için; eşleştirme Query ile yapılır
+	SQL      string   `json:"sql"` // for humans; matching uses Query
 	Query    []byte   `json:"query"`
 	Args     []byte   `json:"args,omitempty"`
 	Response [][]byte `json:"response"`
@@ -60,13 +76,18 @@ func NewID() string {
 
 var idPattern = regexp.MustCompile(`^[0-9a-f]{8}$`)
 
-// Save kaydı yalnızca kullanıcının okuyabileceği bir dosyaya atomik olarak yazar.
-func Save(dir string, t *Tape) error {
+// Init creates the recording directory. Recordings contain real user data, so
+// the directory makes git ignore it.
+func Init(dir string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
 	}
-	// Kayıtlar gerçek kullanıcı verisi taşır; yanlışlıkla commit edilmesin.
-	if err := os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("*\n"), 0o600); err != nil {
+	return os.WriteFile(filepath.Join(dir, ".gitignore"), []byte("*\n"), 0o600)
+}
+
+// Save atomically writes the tape to a file only the current user can read.
+func Save(dir string, t *Tape) error {
+	if err := Init(dir); err != nil {
 		return err
 	}
 	b, err := json.MarshalIndent(t, "", " ")
@@ -82,7 +103,7 @@ func Save(dir string, t *Tape) error {
 
 func Load(dir, id string) (*Tape, error) {
 	if !idPattern.MatchString(id) {
-		return nil, fmt.Errorf("geçersiz kayıt numarası: %q", id)
+		return nil, fmt.Errorf("invalid recording ID: %q", id)
 	}
 	b, err := os.ReadFile(filepath.Join(dir, id+".json"))
 	if err != nil {
@@ -90,15 +111,15 @@ func Load(dir, id string) (*Tape, error) {
 	}
 	t := &Tape{}
 	if err := json.Unmarshal(b, t); err != nil {
-		return nil, fmt.Errorf("%s okunamadı: %w", id, err)
+		return nil, fmt.Errorf("cannot read %s: %w", id, err)
 	}
 	if t.Version != Version {
-		return nil, fmt.Errorf("%s: kayıt sürümü %d desteklenmiyor", id, t.Version)
+		return nil, fmt.Errorf("%s: unsupported recording version %d", id, t.Version)
 	}
 	return t, nil
 }
 
-// List kayıtları yeniden eskiye döner; okunamayanları atlar.
+// List returns recordings newest first, skipping unreadable ones.
 func List(dir string) ([]*Tape, error) {
 	files, err := filepath.Glob(filepath.Join(dir, "*.json"))
 	if err != nil {

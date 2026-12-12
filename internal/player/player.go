@@ -1,4 +1,4 @@
-// Package player bir kaydı, gerçek veritabanına hiç bağlanmadan yeniden oynatır.
+// Package player replays a recording without contacting the real database or services.
 package player
 
 import (
@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"sync"
 
+	"replay/internal/outbound"
 	"replay/internal/tape"
 	"replay/internal/wire"
 )
@@ -22,11 +23,11 @@ import (
 type Verdict int
 
 const (
-	Same       Verdict = iota // sağlıklı kayıt, aynı cevap
-	Fixed                     // kayıtta 5xx, şimdi değil
-	StillFails                // kayıtta da şimdi de 5xx
-	Different                 // cevap değişti
-	Incomplete                // kayıtta olmayan veri istendi, sonuca güvenilmez
+	Same       Verdict = iota // recorded healthy, same response
+	Fixed                     // recorded 5xx, no longer
+	StillFails                // 5xx then and now
+	Different                 // the response changed
+	Incomplete                // unrecorded data was requested; the outcome proves nothing
 )
 
 type Result struct {
@@ -34,26 +35,31 @@ type Result struct {
 	Status   int
 	Body     []byte
 	SameBody bool
-	Missing  []string // kayıtta olmayan okumalar
-	Assumed  []string // başarılı varsayılan yazmalar
-	Loose    []string // değeri farklı eşleşenler
-	Outside  []string // istek dışında kaydedilmiş cevapla karşılananlar
-	Unused   []string // kayıtta olup bu sefer çalışmayanlar
+	Missing  []string // reads and calls that were not recorded
+	Assumed  []string // unrecorded writes, assumed to succeed
+	Loose    []string // matched although values differ
+	Outside  []string // answered from background traffic
+	Unused   []string // recorded but not used this time
 }
 
 type Player struct {
 	tape    *tape.Tape
 	matcher *tape.Matcher
+	calls   *tape.CallMatcher
 	mu      sync.Mutex
-	active  bool // istek gönderildi; önceki sorgular uygulamanın açılışına ait
+	active  bool // the request was sent; earlier traffic belongs to app startup
 	res     Result
 }
 
 func New(t *tape.Tape) *Player {
-	return &Player{tape: t, matcher: tape.NewMatcher(t.Events, t.Background)}
+	return &Player{
+		tape:    t,
+		matcher: tape.NewMatcher(t.Events, t.Background),
+		calls:   tape.NewCallMatcher(t.Calls, t.BackgroundCalls),
+	}
 }
 
-// Run kaydedilen isteği app'e gönderir ve sonucu değerlendirir.
+// Run sends the recorded request to app and judges the outcome.
 func (p *Player) Run(ctx context.Context, app string) (*Result, error) {
 	in := p.tape.Request
 	req, err := http.NewRequestWithContext(ctx, in.Method, "http://"+app+in.URI, bytes.NewReader(in.Body))
@@ -61,9 +67,7 @@ func (p *Player) Run(ctx context.Context, app string) (*Result, error) {
 		return nil, err
 	}
 	req.Header = in.Header.Clone()
-	for _, h := range []string{"Connection", "Keep-Alive", "Transfer-Encoding", "Upgrade", "Te", "Trailer", "Proxy-Connection"} {
-		req.Header.Del(h)
-	}
+	outbound.StripHopHeaders(req.Header)
 	req.Host = in.Host
 	p.mu.Lock()
 	p.active = true
@@ -88,6 +92,9 @@ func (p *Player) Run(ctx context.Context, app string) (*Result, error) {
 	for _, e := range p.matcher.Remaining() {
 		r.Unused = append(r.Unused, e.SQL)
 	}
+	for _, c := range p.calls.Remaining() {
+		r.Unused = append(r.Unused, c.String())
+	}
 	was, now := p.tape.Response.Status, r.Status
 	switch {
 	case len(r.Missing) > 0:
@@ -104,7 +111,7 @@ func (p *Player) Run(ctx context.Context, app string) (*Result, error) {
 	return &r, nil
 }
 
-// ServeDB kayıttan cevap veren sahte MySQL sunucusudur.
+// ServeDB is a MySQL server that answers from the recording.
 func (p *Player) ServeDB(l net.Listener) error {
 	for {
 		conn, err := l.Accept()
@@ -155,7 +162,7 @@ func (p *Player) serve(conn net.Conn) error {
 		}
 		packets := p.answer(cmd)
 		if cmd.Op == wire.ComStmtPrepare && len(packets[0]) >= 5 && packets[0][0] == 0 {
-			// Kayıttaki numaralar farklı bağlantılardan gelip çakışabilir; yenisini ver.
+			// Recorded IDs come from different connections and may collide.
 			stmtID++
 			head := bytes.Clone(packets[0])
 			binary.LittleEndian.PutUint32(head[1:], stmtID)
@@ -186,7 +193,7 @@ func (p *Player) answer(c wire.Command) [][]byte {
 	sql := string(c.Query)
 	if !active {
 		if kind == tape.Missing {
-			log.Printf("açılış sorgusu kayıtta yok: %s", sql)
+			log.Printf("startup query was not recorded: %s", sql)
 		}
 	} else if c.Op == wire.ComStmtExecute || c.Op == wire.ComQuery || kind == tape.Missing {
 		p.mu.Lock()
@@ -199,7 +206,7 @@ func (p *Player) answer(c wire.Command) [][]byte {
 			p.res.Outside = append(p.res.Outside, sql)
 		case tape.Missing:
 			if sql == "" {
-				sql = fmt.Sprintf("komut 0x%02x", c.Op)
+				sql = fmt.Sprintf("command 0x%02x", c.Op)
 			}
 			p.res.Missing = append(p.res.Missing, sql)
 		}
@@ -209,7 +216,7 @@ func (p *Player) answer(c wire.Command) [][]byte {
 	case e != nil:
 		return e.Response
 	case kind == tape.Missing:
-		return [][]byte{wire.Error("replay: bu sorgu kayıtta yok: " + sql)}
+		return [][]byte{wire.Error("replay: query was not recorded: " + sql)}
 	case kind == tape.Assumed && c.Op == wire.ComStmtPrepare:
 		return wire.PrepareOK(tape.Params(c.Query))
 	case kind == tape.Assumed:

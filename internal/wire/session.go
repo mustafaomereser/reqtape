@@ -2,27 +2,27 @@ package wire
 
 import "encoding/binary"
 
-// Command, bağlantıya özgü deyim numarasından arındırılmış komuttur.
+// Command is a client command without its connection-specific statement ID.
 type Command struct {
 	Op    byte
-	Query []byte // SQL; deyim komutlarında prepare edilen SQL
-	Args  []byte // bağlanan parametrelerin ham hali
-	Stmt  *Stmt  // deyim komutlarında, biliniyorsa
+	Query []byte // SQL; for statement commands, the prepared SQL
+	Args  []byte // raw bound parameters
+	Stmt  *Stmt  // set for statement commands when known
 }
 
-// Stmt hazırlanmış bir deyimdir.
+// Stmt is a prepared statement.
 type Stmt struct {
 	Query    []byte
-	Response [][]byte // prepare cevabı
+	Response [][]byte // prepare response
 	long     []byte
 }
 
-// Session bir bağlantıdaki hazırlanmış deyimleri izler.
+// Session tracks the prepared statements of one connection.
 type Session struct{ stmts map[uint32]*Stmt }
 
 func NewSession() *Session { return &Session{stmts: map[uint32]*Stmt{}} }
 
-// Decode ham komutu çözer.
+// Decode parses a raw command.
 func (s *Session) Decode(p []byte) Command {
 	c := Command{Op: p[0]}
 	switch c.Op {
@@ -56,7 +56,7 @@ func (s *Session) Decode(p []byte) Command {
 	return c
 }
 
-// Prepared, başarılı bir prepare cevabındaki deyimi kaydeder.
+// Prepared registers the statement of a successful prepare response.
 func (s *Session) Prepared(query []byte, response [][]byte) {
 	if len(response) > 0 && len(response[0]) >= 5 && response[0][0] == 0 {
 		s.stmts[binary.LittleEndian.Uint32(response[0][1:])] = &Stmt{Query: query, Response: response}

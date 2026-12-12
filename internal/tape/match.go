@@ -12,15 +12,15 @@ import (
 type Kind int
 
 const (
-	Exact    Kind = iota // birebir aynı
-	TimeOnly             // yalnızca tarih/saat değerleri farklı
-	Shape                // yazma sorgusu, değerleri farklı
-	Assumed              // kayıtta yok, başarılı varsayıldı
-	Outside              // istek dışında kaydedilmiş bir cevap; eski olabilir
-	Missing              // kayıtta yok, cevaplanamaz
+	Exact    Kind = iota // identical
+	TimeOnly             // only date/time values differ
+	Shape                // a write whose values differ
+	Assumed              // a write that was not recorded; assumed to succeed
+	Outside              // answered from background traffic; may be stale
+	Missing              // not recorded, cannot be answered
 )
 
-// Matcher kayıttaki olayları sırayla tüketir.
+// Matcher consumes recorded database events in order.
 type Matcher struct {
 	mu         sync.Mutex
 	events     []*Event
@@ -32,8 +32,8 @@ func NewMatcher(events, background []*Event) *Matcher {
 	return &Matcher{events: events, background: background, used: make([]bool, len(events))}
 }
 
-// Idle, istek henüz gönderilmemişken (uygulama açılırken) gelen komutu
-// isteğin olaylarını tüketmeden cevaplar.
+// Idle answers a command that arrives before the request is sent (app startup)
+// without consuming the request's events.
 func (m *Matcher) Idle(c wire.Command) (*Event, Kind) {
 	if e := find(m.background, c); e != nil {
 		return e, Outside
@@ -56,14 +56,13 @@ func find(events []*Event, c wire.Command) *Event {
 	return nil
 }
 
-// Next komuta karşılık gelen ilk kullanılmamış olayı bulur.
-// Okumalarda değer farkına göz yumulmaz: başka bir satırın verisini sessizce
-// döndürmek, cevap vermemekten kötüdür.
+// Next finds the first unused event for a command. Reads never match when their
+// values differ: silently returning another row is worse than no answer.
 func (m *Matcher) Next(c wire.Command) (*Event, Kind) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	// Prepare veri taşımaz; her bağlantı aynı deyimi yeniden hazırlayabilir.
+	// Preparing carries no data, and every connection may repeat it.
 	if c.Op == wire.ComStmtPrepare {
 		if e := find(m.events, c); e != nil {
 			return e, Exact
@@ -105,7 +104,7 @@ func (m *Matcher) take(c wire.Command, f func([]byte) []byte, ignoreArgs bool) *
 	return nil
 }
 
-// Remaining kullanılmayan sorguları döner.
+// Remaining returns the queries that were not used.
 func (m *Matcher) Remaining() []*Event {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -126,7 +125,7 @@ var (
 func maskTime(b []byte) []byte   { return timePattern.ReplaceAll(b, []byte("<t>")) }
 func maskValues(b []byte) []byte { return valuePattern.ReplaceAll(b, []byte("?")) }
 
-// Params SQL'deki yer tutucuları sayar.
+// Params counts the placeholders in a statement.
 func Params(q []byte) int { return bytes.Count(valuePattern.ReplaceAll(q, nil), []byte("?")) }
 
 func keyword(q []byte) string {
@@ -147,7 +146,8 @@ func isWrite(q []byte) bool {
 	return false
 }
 
-// isNeutral veri döndürmeyen bağlantı/transaction komutlarıdır; kayıtta olmasalar da OK denebilir.
+// isNeutral reports connection and transaction commands that return no data and
+// can be acknowledged even when they were not recorded.
 func isNeutral(c wire.Command) bool {
 	switch c.Op {
 	case wire.ComPing, wire.ComInitDB, wire.ComResetConn, wire.ComStmtReset:

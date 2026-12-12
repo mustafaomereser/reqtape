@@ -23,7 +23,7 @@ func TestMatcher(t *testing.T) {
 	} {
 		m := NewMatcher([]*Event{{Op: wire.ComQuery, Query: []byte(c.recorded)}}, nil)
 		if _, got := m.Next(q(c.asked)); got != c.want {
-			t.Errorf("%q: %v, beklenen %v", c.asked, got, c.want)
+			t.Errorf("%q: %v, want %v", c.asked, got, c.want)
 		}
 	}
 }
@@ -34,15 +34,15 @@ func TestMatcherConsumesInOrder(t *testing.T) {
 	x, _ := m.Next(q("SELECT 1"))
 	y, _ := m.Next(q("SELECT 1"))
 	if x != a || y != b {
-		t.Error("olaylar sırayla tüketilmedi")
+		t.Error("events were not consumed in order")
 	}
 	if _, k := m.Next(q("SELECT 1")); k != Missing {
-		t.Error("tükenen kayıt tekrar kullanıldı")
+		t.Error("a consumed event was reused")
 	}
 }
 
 func TestLoadRejectsPath(t *testing.T) {
 	if _, err := Load(t.TempDir(), "../../x"); err == nil {
-		t.Error("yol içeren kayıt numarası kabul edildi")
+		t.Error("an ID containing a path was accepted")
 	}
 }

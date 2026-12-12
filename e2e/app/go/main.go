@@ -1,9 +1,10 @@
-// database/sql havuzu ve baştan hazırlanmış deyimler kullanan örnek.
+// Uses a database/sql pool with a statement prepared at startup.
 package main
 
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"log"
 	"net/http"
 	"os"
@@ -11,6 +12,8 @@ import (
 
 	_ "github.com/go-sql-driver/mysql"
 )
+
+var fixed = os.Getenv("DEMO_MODE") == "fixed"
 
 func main() {
 	db, err := sql.Open("mysql", "root@tcp(127.0.0.1:"+os.Getenv("DB_PORT")+")/demo")
@@ -21,27 +24,53 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
-	http.HandleFunc("/order", func(w http.ResponseWriter, r *http.Request) {
+	http.HandleFunc("/order", handle(func(r *http.Request) (any, error) {
 		var note string
 		var name *string
 		id := r.URL.Query().Get("id")
-		err := get.QueryRow(id).Scan(&note, &name)
-		if err == nil && name == nil && os.Getenv("DEMO_MODE") == "fixed" {
-			s := "silinmiş"
-			name = &s
+		if err := get.QueryRow(id).Scan(&note, &name); err != nil {
+			return nil, err
 		}
-		if err != nil || name == nil {
-			log.Print("müşteri yok: ", err)
-			http.Error(w, "hata", 500)
-			return
+		if name == nil {
+			if !fixed {
+				return nil, errors.New("order has no customer")
+			}
+			name = new(string)
+			*name = "deleted"
 		}
 		who := strings.ToUpper(*name)
-		if _, err := db.Exec("INSERT INTO views (order_id, who) VALUES (?, ?)", id, who); err != nil {
+		_, err := db.Exec("INSERT INTO views (order_id, who) VALUES (?, ?)", id, who)
+		return map[string]string{"who": who, "note": note}, err
+	}))
+	http.HandleFunc("/pay", handle(func(*http.Request) (any, error) {
+		res, err := http.Post(os.Getenv("API_URL")+"/charge", "application/json", strings.NewReader(`{"amount":5}`))
+		if err != nil {
+			return nil, err
+		}
+		defer res.Body.Close()
+		var answer struct{ Charge *struct{ ID string } }
+		if err := json.NewDecoder(res.Body).Decode(&answer); err != nil {
+			return nil, err
+		}
+		if answer.Charge == nil {
+			if !fixed {
+				return nil, errors.New("no charge in answer")
+			}
+			return "DECLINED", nil
+		}
+		return strings.ToUpper(answer.Charge.ID), nil
+	}))
+	log.Fatal(http.ListenAndServe("127.0.0.1:"+os.Getenv("APP_PORT"), nil))
+}
+
+func handle(f func(*http.Request) (any, error)) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		v, err := f(r)
+		if err != nil {
 			log.Print(err)
-			http.Error(w, "hata", 500)
+			http.Error(w, "error", http.StatusInternalServerError)
 			return
 		}
-		json.NewEncoder(w).Encode(map[string]string{"who": who, "note": note})
-	})
-	log.Fatal(http.ListenAndServe("127.0.0.1:"+os.Getenv("APP_PORT"), nil))
+		json.NewEncoder(w).Encode(v)
+	}
 }

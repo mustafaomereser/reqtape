@@ -1,4 +1,4 @@
-// Package wire, MySQL istemci/sunucu protokolünün kayıt ve oynatma için gereken kısmıdır.
+// Package wire implements the parts of the MySQL client/server protocol needed to record and replay.
 package wire
 
 import (
@@ -11,8 +11,8 @@ import (
 
 const maxChunk = 0xffffff
 
-// Packet mantıksal bir pakettir; 16 MB'ı aşıp telde bölünmüş paketler birleştirilmiş gelir.
-// Seq son parçanın sıra numarasıdır.
+// Packet is a logical packet: payloads split on the wire at 16 MB are joined.
+// Seq is the sequence number of the last chunk.
 type Packet struct {
 	Seq     byte
 	Payload []byte
@@ -38,7 +38,7 @@ func ReadPacket(r io.Reader) (Packet, error) {
 	}
 }
 
-// WritePacket paketi seq'ten başlayarak yazar ve sıradaki numarayı döner.
+// WritePacket writes the payload starting at seq and returns the next sequence number.
 func WritePacket(w io.Writer, seq byte, payload []byte) (byte, error) {
 	for {
 		n := min(len(payload), maxChunk)
@@ -80,15 +80,15 @@ const (
 	statusMoreResults  = 0x0008
 )
 
-var ErrUnsupported = errors.New("desteklenmeyen protokol özelliği")
+var ErrUnsupported = errors.New("unsupported protocol feature")
 
-// HasResponse, sunucunun cevap göndermediği komutlar için false döner.
+// HasResponse is false for commands the server never answers.
 func HasResponse(cmd byte) bool {
 	return cmd != ComStmtClose && cmd != ComStmtLongData && cmd != ComQuit
 }
 
-// ReadResponse bir komutun cevabını sonuna kadar okur, her paketi emit'e verir.
-// Müzakerede CLIENT_DEPRECATE_EOF kapatıldığı için sonuç kümeleri hep EOF ile biter.
+// ReadResponse reads one complete command response, passing every packet to emit.
+// CLIENT_DEPRECATE_EOF is negotiated away, so result sets always end with EOF.
 func ReadResponse(r *bufio.Reader, cmd byte, emit func(Packet) error) error {
 	next := func() ([]byte, error) {
 		p, err := ReadPacket(r)
@@ -96,7 +96,7 @@ func ReadResponse(r *bufio.Reader, cmd byte, emit func(Packet) error) error {
 			return nil, err
 		}
 		if len(p.Payload) == 0 {
-			return nil, errors.New("boş cevap paketi")
+			return nil, errors.New("empty response packet")
 		}
 		return p.Payload, emit(p)
 	}
@@ -131,11 +131,11 @@ func ReadResponse(r *bufio.Reader, cmd byte, emit func(Packet) error) error {
 			case 0x00:
 				status = okStatus(b)
 			default:
-				st, failed, err := untilEOF() // sütun tanımları
+				st, failed, err := untilEOF() // column definitions
 				if err != nil || failed || st&statusCursorExists != 0 {
 					return err
 				}
-				if status, failed, err = untilEOF(); err != nil || failed { // satırlar
+				if status, failed, err = untilEOF(); err != nil || failed { // rows
 					return err
 				}
 			}
@@ -149,7 +149,7 @@ func ReadResponse(r *bufio.Reader, cmd byte, emit func(Packet) error) error {
 			return err
 		}
 		if len(b) < 9 {
-			return errors.New("kısa prepare cevabı")
+			return errors.New("short prepare response")
 		}
 		for _, n := range []uint16{binary.LittleEndian.Uint16(b[7:]), binary.LittleEndian.Uint16(b[5:])} {
 			if n > 0 {
@@ -163,7 +163,7 @@ func ReadResponse(r *bufio.Reader, cmd byte, emit func(Packet) error) error {
 		_, _, err := untilEOF()
 		return err
 	case ComChangeUser, ComBinlogDump:
-		return fmt.Errorf("%w: komut 0x%02x", ErrUnsupported, cmd)
+		return fmt.Errorf("%w: command 0x%02x", ErrUnsupported, cmd)
 	default:
 		_, err := next()
 		return err

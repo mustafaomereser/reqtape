@@ -1,4 +1,4 @@
-// Package recorder uygulamanın önünde HTTP, veritabanının önünde MySQL vekili çalıştırıp istekleri kaydeder.
+// Package recorder captures requests using proxies in front of the app, the database and the network.
 package recorder
 
 import (
@@ -14,6 +14,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"slices"
 	"sync"
 	"time"
 
@@ -22,36 +23,44 @@ import (
 )
 
 const (
-	maxRequestBody  = 10 << 20
-	maxResponseBody = 1 << 20
-	maxEventBytes   = 64 << 20
-	maxBackground   = 200     // istek dışı sorgu sayısı
-	maxBackgroundSz = 1 << 20 // istek dışı tek sorgunun cevabı
+	maxRequestBody    = 10 << 20
+	maxResponseBody   = 1 << 20
+	maxEventBytes     = 64 << 20
+	maxBackground     = 200     // entries kept from outside any request
+	maxBackgroundSize = 1 << 20 // size limit of each
 )
 
 type Recorder struct {
 	Dir     string
-	DB      string // gerçek veritabanı adresi
-	KeepAll bool   // false ise yalnızca 5xx saklanır
+	DB      string // address of the real database
+	KeepAll bool   // keep every request, not only 5xx
 
-	// Prototip sınırı: hangi sorgunun hangi isteğe ait olduğu, istekler
-	// tek tek geçirilerek garanti edilir.
+	// Requests are handled one at a time: for now that is how traffic is
+	// attributed to the right request.
 	serial sync.Mutex
 
-	mu      sync.Mutex
-	current *capture
-	version string
-	outside []*tape.Event
+	mu           sync.Mutex
+	current      *capture
+	version      string
+	outside      []*tape.Event
+	outsideCalls []*tape.Call
 }
 
 type capture struct {
 	tape     *tape.Tape
-	prepared map[string]bool // bu istekte kayda giren prepare'ler
+	prepared map[string]bool // statements whose prepare is already on the tape
 	size     int
-	rejected string // doluysa kayıt eksiktir ve saklanmaz
+	rejected string // when set the tape is incomplete and will not be saved
 }
 
-// Handler app'e yönlendiren ve kaydeden HTTP vekilini döner.
+func (c *capture) grow(n int) {
+	if c.size += n; c.size > maxEventBytes && c.rejected == "" {
+		c.rejected = "recorded traffic too large"
+		c.tape.Events, c.tape.Calls = nil, nil
+	}
+}
+
+// Handler forwards requests to app and records them.
 func (r *Recorder) Handler(app *url.URL) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
 		r.serial.Lock()
@@ -63,11 +72,11 @@ func (r *Recorder) Handler(app *url.URL) http.Handler {
 		}}
 		body, err := io.ReadAll(io.LimitReader(req.Body, maxRequestBody+1))
 		if err != nil {
-			http.Error(w, "istek gövdesi okunamadı", http.StatusBadRequest)
+			http.Error(w, "replay: cannot read request body", http.StatusBadRequest)
 			return
 		}
 		if len(body) > maxRequestBody {
-			c.rejected = "istek gövdesi çok büyük"
+			c.rejected = "request body too large"
 			req.Body = struct {
 				io.Reader
 				io.Closer
@@ -94,15 +103,15 @@ func (r *Recorder) Handler(app *url.URL) http.Handler {
 				return nil
 			},
 			ErrorHandler: func(w http.ResponseWriter, _ *http.Request, err error) {
-				r.reject("uygulamaya ulaşılamadı")
-				log.Printf("uygulama hatası: %v", err)
+				r.reject("app unreachable")
+				log.Printf("app: %v", err)
 				w.WriteHeader(http.StatusBadGateway)
 			},
 		}
 		r.mu.Lock()
 		r.current = c
 		r.mu.Unlock()
-		defer func() { r.finish(sum) }() // istemci koparsa ReverseProxy panikler; yine de kapat
+		defer func() { r.finish(sum) }() // ReverseProxy panics when the client disconnects
 		proxy.ServeHTTP(w, req)
 	})
 }
@@ -112,11 +121,11 @@ func (r *Recorder) finish(sum *bodySum) {
 	c := r.current
 	r.current = nil
 	version := r.version
-	outside := append([]*tape.Event(nil), r.outside...)
+	outside, outsideCalls := slices.Clone(r.outside), slices.Clone(r.outsideCalls)
 	r.mu.Unlock()
 
 	t := c.tape
-	t.Background = outside
+	t.Background, t.BackgroundCalls = outside, outsideCalls
 	t.DurationMS = time.Since(t.Time).Milliseconds()
 	t.ServerVersion = version
 	t.Response.SHA256 = hex.EncodeToString(sum.hash.Sum(nil))
@@ -125,14 +134,14 @@ func (r *Recorder) finish(sum *bodySum) {
 		return
 	}
 	if c.rejected != "" {
-		log.Printf("kaydedilmedi: %s %s (%s)", t.Request.Method, t.Request.URI, c.rejected)
+		log.Printf("not recorded: %s %s (%s)", t.Request.Method, t.Request.URI, c.rejected)
 		return
 	}
 	if err := tape.Save(r.Dir, t); err != nil {
-		log.Printf("kayıt yazılamadı: %v", err)
+		log.Printf("cannot save recording: %v", err)
 		return
 	}
-	log.Printf("kaydedildi: %s  %d  %s %s  (%d db olayı)", t.ID, t.Response.Status, t.Request.Method, t.Request.URI, len(t.Events))
+	log.Printf("recorded: %s  %d  %s %s  (%d database events, %d outbound calls)", t.ID, t.Response.Status, t.Request.Method, t.Request.URI, len(t.Events), len(t.Calls))
 }
 
 func (r *Recorder) reject(why string) {
@@ -143,7 +152,8 @@ func (r *Recorder) reject(why string) {
 	}
 }
 
-// begin komut başladığında etkin isteği döner; cevap geç gelse de olay doğru isteğe yazılır.
+// begin returns the active request when a command starts, so that a late
+// response is never attributed to the next request.
 func (r *Recorder) begin() *capture {
 	r.mu.Lock()
 	defer r.mu.Unlock()
@@ -154,7 +164,11 @@ func (r *Recorder) add(c *capture, st *wire.Stmt, e *tape.Event, size int) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if c == nil {
-		r.addOutside(e, size)
+		if size <= maxBackgroundSize {
+			r.outside = remember(r.outside, e, func(o *tape.Event) bool {
+				return o.Op == e.Op && bytes.Equal(o.Query, e.Query) && bytes.Equal(o.Args, e.Args)
+			})
+		}
 		return
 	}
 	if c != r.current || c.rejected != "" {
@@ -163,33 +177,26 @@ func (r *Recorder) add(c *capture, st *wire.Stmt, e *tape.Event, size int) {
 	if e.Op == wire.ComStmtPrepare {
 		c.prepared[string(e.Query)] = true
 	} else if st != nil && !c.prepared[string(st.Query)] {
-		// Havuzdaki bağlantı bu deyimi önceki bir istekte hazırlamış; oynatmada yeniden hazırlanacak.
+		// A pooled connection prepared this earlier; the replayed app will prepare it again.
 		c.prepared[string(st.Query)] = true
 		c.tape.Events = append(c.tape.Events, &tape.Event{Op: wire.ComStmtPrepare, SQL: string(st.Query), Query: st.Query, Response: st.Response})
 	}
-	if c.size += size; c.size > maxEventBytes {
-		c.rejected = "veritabanı cevapları çok büyük"
-		c.tape.Events = nil
+	if c.grow(size); c.rejected != "" {
 		return
 	}
 	c.tape.Events = append(c.tape.Events, e)
 }
 
-// addOutside istek dışı sorguyu saklar; aynı sorgunun yalnızca son cevabı tutulur.
-func (r *Recorder) addOutside(e *tape.Event, size int) {
-	if size > maxBackgroundSz {
-		return
+// remember appends v, replacing an equal older entry and dropping the oldest when full.
+func remember[T any](list []*T, v *T, same func(*T) bool) []*T {
+	if i := slices.IndexFunc(list, same); i >= 0 {
+		list[i] = v
+		return list
 	}
-	for i, o := range r.outside {
-		if o.Op == e.Op && bytes.Equal(o.Query, e.Query) && bytes.Equal(o.Args, e.Args) {
-			r.outside[i] = e
-			return
-		}
+	if len(list) == maxBackground {
+		list = slices.Delete(list, 0, 1)
 	}
-	if len(r.outside) == maxBackground {
-		r.outside = r.outside[1:]
-	}
-	r.outside = append(r.outside, e)
+	return append(list, v)
 }
 
 type bodySum struct {
@@ -203,7 +210,7 @@ func (b *bodySum) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-// ServeDB MySQL vekilini çalıştırır.
+// ServeDB runs the MySQL proxy.
 func (r *Recorder) ServeDB(l net.Listener) error {
 	for {
 		conn, err := l.Accept()
@@ -213,8 +220,8 @@ func (r *Recorder) ServeDB(l net.Listener) error {
 		go func() {
 			defer conn.Close()
 			if err := r.proxyDB(conn); err != nil && !errors.Is(err, io.EOF) && !errors.Is(err, net.ErrClosed) {
-				r.reject("veritabanı bağlantısı: " + err.Error())
-				log.Printf("veritabanı bağlantısı: %v", err)
+				r.reject("database connection: " + err.Error())
+				log.Printf("database connection: %v", err)
 			}
 		}()
 	}
@@ -237,10 +244,10 @@ func (r *Recorder) proxyDB(client net.Conn) error {
 	for {
 		p, err := wire.ReadPacket(cr)
 		if err != nil {
-			return nil // istemci QUIT göndermeden kapatabilir
+			return nil // clients may disconnect without QUIT
 		}
 		if len(p.Payload) == 0 {
-			return errors.New("boş komut")
+			return errors.New("empty command")
 		}
 		active := r.begin()
 		cmd := session.Decode(p.Payload)
@@ -269,8 +276,8 @@ func (r *Recorder) proxyDB(client net.Conn) error {
 			}
 			return nil
 		})
-		// Olay, istemci cevabı görmeden önce kayda girmeli; yoksa istek
-		// biterken son sorgu kaçabilir.
+		// Record before the client sees the end of the response; otherwise the
+		// request could finish first and lose its last query.
 		if err == nil {
 			if cmd.Op == wire.ComStmtPrepare {
 				session.Prepared(cmd.Query, e.Response)
@@ -286,7 +293,7 @@ func (r *Recorder) proxyDB(client net.Conn) error {
 	}
 }
 
-// relayAuth kimlik doğrulamayı olduğu gibi aktarır; hiçbir parçası kaydedilmez.
+// relayAuth passes authentication through. None of it is recorded.
 func (r *Recorder) relayAuth(cr, sr *bufio.Reader, client, server net.Conn) (bool, error) {
 	forward := func(from *bufio.Reader, to net.Conn) ([]byte, error) {
 		p, err := wire.ReadPacket(from)
@@ -335,14 +342,14 @@ func (r *Recorder) relayAuth(cr, sr *bufio.Reader, client, server net.Conn) (boo
 			return false, err
 		}
 		if len(b) == 0 {
-			return false, errors.New("boş kimlik doğrulama paketi")
+			return false, errors.New("empty authentication packet")
 		}
 		switch {
 		case b[0] == 0x00:
 			return true, nil
 		case b[0] == 0xff:
 			return false, nil
-		case b[0] == 0x01 && len(b) == 2 && b[1] == 3: // caching_sha2: hızlı doğrulama tamam
+		case b[0] == 0x01 && len(b) == 2 && b[1] == 3: // caching_sha2 fast authentication succeeded
 			continue
 		}
 		if _, err := forward(cr, server); err != nil {

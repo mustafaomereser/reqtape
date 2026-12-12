@@ -1,45 +1,65 @@
-# replay (geçici ad)
+# replay
 
-Canlıda 5xx dönen isteği veritabanı cevaplarıyla birlikte kaydeder, yerelde **veritabanı olmadan** yeniden oynatır.
+Record a failing request in production, then replay it on your machine **without the database or the APIs it talked to**. Fix the code, replay again, and see whether the same request now succeeds.
 
-Araya HTTP ve MySQL protokolü seviyesinde girer, uygulamanın dilini bilmez. PHP, Node.js (mysql2), Python (PyMySQL) ve Go (go-sql-driver) ile test edilir.
+replay works at the protocol level (HTTP and MySQL), so it does not care what language the app is written in. It is tested with PHP, Node.js, Python and Go.
 
-```
-go build -o replay.exe .
+> **Early prototype. Not ready for production use**, see [Limitations](#limitations).
 
-# Kayıt: uygulama 3307'ye bağlanır, istekler 8080'den girer
+## Usage
+
+```sh
+go build .
+
+# 1. Start the recorder. It keeps requests that end in a 5xx response.
 replay record --app 127.0.0.1:8000 --db 127.0.0.1:3306
+
+# 2. Start the app with the variables printed by this command,
+#    and its MySQL connection pointed at 127.0.0.1:3307.
+replay env
+
+# 3. Send traffic to 127.0.0.1:8080, then look at what was recorded.
 replay list
 
-# Oynatma: uygulamayı kendisi başlatır; uygulama yine 3307'ye bağlanmalı
-replay run 8f3a12cd -- php -S 127.0.0.1:8000 -t public_html
+# 4. Replay. replay starts the app itself, with the same MySQL address.
+replay run 8f3a12cd -- php -S 127.0.0.1:8000 -t public
 ```
 
-Çıkış kodları: `0` düzeldi/aynı, `1` hâlâ hatalı/farklı, `2` çalıştırılamadı, `3` kayıt yetersiz.
+| Result | Exit code |
+|---|---|
+| `FIXED`, `SAME` | 0 |
+| `STILL FAILING`, `DIFFERENT RESPONSE` | 1 |
+| could not run | 2 |
+| `INCOMPLETE RECORDING` | 3 |
 
-## Eşleştirme
+## How it works
 
-- Okumalar birebir ya da yalnızca tarih/saat farkıyla eşleşir. Kayıtta olmayan okuma hata alır ve sonuç "kayıt yetersiz" olur.
-- Yazmalar aynı biçimdeyse değerleri farklı olsa da eşleşir. Kayıtta hiç yoksa başarılı varsayılır ve raporda listelenir.
-- İstek dışında çalışan sorgular (açılış, havuz kontrolü) ayrı tutulur. Oynatılan istek bunlardan birini kullanırsa raporda belirtilir.
+| Traffic | Recording | Replay |
+|---|---|---|
+| Incoming request | reverse proxy in front of the app | sent again by replay |
+| MySQL | proxy in front of the database | fake server that answers from the recording |
+| Outbound HTTP(S) | proxy set through environment variables | same proxy, answering from the recording |
 
-## Sınırlar
+To read HTTPS calls, replay creates a certificate authority when it starts. Its key is never written to disk. It is trusted only by apps started with the variables from `replay env`. Restart the app whenever you restart the recorder.
 
-**Henüz canlı ortam için değil.**
+**Matching.** Reads must be identical, except for dates and times. Writes may differ in their values. A write that was never recorded is assumed to succeed. A read or an API call that was never recorded fails, and the result is reported as incomplete. Everything that was not an exact match is listed in the report.
 
-- İstekler kaydederken tek tek işlenir; sorguyu doğru isteğe bağlamanın şimdilik tek yolu bu.
-- Kayıtlar çerez, parola ve müşteri verisini **maskelemeden** içerir.
-- Veritabanı olarak yalnızca MySQL/MariaDB desteklenir.
-- Dış API cevapları, Redis, oturum dosyaları, saat ve rastgele değerler kaydedilmez.
-- Oynatma sırasında ortam değişkenindeki vekile uyan HTTP istemcileri (curl gibi) engellenir. Diğer dış çağrılar (SMTP, stream) **gerçekten gider**.
-- SSL zorunlu MySQL, `LOAD DATA LOCAL` ve WebSocket desteklenmez.
+## Limitations
 
-## Test
+- Requests are processed **one at a time** while recording.
+- Recordings contain cookies, request bodies and database rows **unmasked**. Headers of outbound requests are not stored.
+- An app that calls its own public address during a request will deadlock while being recorded.
+- Only MySQL and MariaDB are supported. Redis, PostgreSQL, session files, the clock and random values are not recorded.
+- Outbound calls are only captured if the HTTP client honors proxy variables. PHP streams (`file_get_contents`) and Java do not. Node.js needs a version that supports `NODE_USE_ENV_PROXY`. Go on Windows does not trust the generated certificate, and Go never proxies calls to localhost.
+- **Anything else the app sends during a replay is real.** That includes SMTP, raw sockets and the uncaptured clients above. For PHP, `mail()` and URL streams are disabled.
+- MySQL servers that require SSL, `LOAD DATA LOCAL` and WebSockets are not supported.
 
-```
+## Tests
+
+```sh
 (cd e2e/app/node && npm install)
-pip install -r e2e/app/python/requirements.txt   # başka bir Python için: REPLAY_PYTHON
-REPLAY_MYSQL_BIN=D:/xampp/mysql/bin go test ./...
+pip install -r e2e/app/python/requirements.txt
+REPLAY_MYSQL_BIN=/path/to/mysql/bin go test ./...
 ```
 
-Geçici bir klasörde kendi MariaDB'sini açar, var olan veritabanlarına dokunmaz. Değişken verilmezse uçtan uca test atlanır.
+The tests start their own MariaDB in a temporary directory. Without `REPLAY_MYSQL_BIN`, the tests that need it are skipped. `REPLAY_PYTHON` selects another Python interpreter.

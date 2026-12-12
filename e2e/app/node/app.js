@@ -1,14 +1,38 @@
-// Bağlantı havuzu ve önbelleğe alınan prepared statement kullanan örnek.
+// Uses a connection pool with cached prepared statements.
 const http = require('http'), mysql = require('mysql2/promise');
-const pool = mysql.createPool({ host: '127.0.0.1', port: +process.env.DB_PORT, user: 'root', database: 'demo', connectionLimit: 1 });
-const order = async (id) => {
+const { DB_PORT, APP_PORT, API_URL, DEMO_MODE } = process.env;
+const fixed = DEMO_MODE === 'fixed';
+const pool = mysql.createPool({ host: '127.0.0.1', port: +DB_PORT, user: 'root', database: 'demo', connectionLimit: 1 });
+
+async function order(id) {
   const [rows] = await pool.execute('SELECT o.id, o.note, c.name FROM orders o LEFT JOIN customers c ON c.id = o.customer_id WHERE o.id = ?', [id]);
   const { name, note } = rows[0];
-  const who = process.env.DEMO_MODE === 'fixed' ? (name ?? 'silinmiş').toUpperCase() : name.toUpperCase();
+  const who = (fixed ? name ?? 'deleted' : name).toUpperCase();
   await pool.execute('INSERT INTO views (order_id, who) VALUES (?, ?)', [id, who]);
   return { who, note };
-};
-pool.query('SELECT VERSION()').then(() => http.createServer(async (req, res) => {
-  try { res.end(JSON.stringify(await order(new URL(req.url, 'http://x').searchParams.get('id')))); }
-  catch (e) { console.error(e.message); res.statusCode = 500; res.end('hata'); }
-}).listen(+process.env.APP_PORT, '127.0.0.1')).catch((e) => { console.error(e); process.exit(1); });
+}
+
+async function pay() {
+  const res = await fetch(API_URL + '/charge', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{"amount":5}' });
+  const { charge } = await res.json();
+  return (fixed ? charge?.id ?? 'declined' : charge.id).toUpperCase();
+}
+
+async function start() {
+  await pool.query('SELECT VERSION()');
+  if (API_URL) {
+    const res = await fetch(API_URL + '/config');
+    if (!res.ok) throw new Error('config: ' + res.status);
+  }
+  http.createServer(async (req, res) => {
+    try {
+      const url = new URL(req.url, 'http://x');
+      res.end(JSON.stringify(url.pathname === '/pay' ? await pay() : await order(url.searchParams.get('id'))));
+    } catch (e) {
+      console.error(e.message, e.cause ?? '');
+      res.statusCode = 500;
+      res.end('error');
+    }
+  }).listen(+APP_PORT, '127.0.0.1');
+}
+start().catch((e) => { console.error(e); process.exit(1); });
