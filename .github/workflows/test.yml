@@ -27,7 +27,9 @@ jobs:
           ln -s "$(pg_config --bindir 2>/dev/null || ls -d /usr/lib/postgresql/*/bin | tail -1)" "$RUNNER_TEMP/postgres"
           (cd e2e/app/node && npm ci)
           (cd e2e/cloudflare && npm ci)
-          (cd e2e/app/java && mvn -q dependency:copy-dependencies -DoutputDirectory=lib)
+          # The full plugin name spares a lookup that Maven Central sometimes fails.
+          for i in 1 2 3; do (cd e2e/app/java && mvn -q org.apache.maven.plugins:maven-dependency-plugin:3.8.1:copy-dependencies -DoutputDirectory=lib) && break; sleep 10; done
+          test -d e2e/app/java/lib
           (cd e2e/app/csharp && dotnet build -v q -o out)
           pip install -r e2e/app/python/requirements.txt
       - name: Start MongoDB
