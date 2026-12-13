@@ -166,3 +166,16 @@ func FuzzMask(f *testing.F) {
 		m.Next(wire.Command{Op: e.Op, Query: b, Args: a, Params: n})
 	})
 }
+
+// Masking gRPC messages decodes protobuf without a schema.
+func FuzzGRPC(f *testing.F) {
+	f.Add([]byte("\x00\x00\x00\x00\x13\x0a\x11ada@example.com\x10\x01"), []byte("\x00\x00\x00\x00\x02\x12\x00"))
+	f.Fuzz(func(t *testing.T, reply, request []byte) {
+		in := &tape.Tape{Response: tape.Response{Status: 500}, Calls: []*tape.Call{{Method: "POST", URL: "https://x/a.B/C",
+			RequestBody: request, Status: 200, Header: http.Header{"Content-Type": {"application/grpc"}}, Body: reply}}}
+		out, err := mask.Tape(in, nil, nil)
+		if err == nil && (len(out.Calls[0].Body) != len(reply) || len(out.Calls[0].RequestBody) != len(request)) {
+			t.Errorf("lengths changed: %q became %q", reply, out.Calls[0].Body)
+		}
+	})
+}

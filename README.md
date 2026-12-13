@@ -44,6 +44,17 @@ You can also start the app yourself: run `reqtape record` without a command, the
 | could not run | 2 |
 | `INCOMPLETE RECORDING` | 3 |
 
+### Queue jobs, cron and other commands
+
+Failures that happen outside a web request can be recorded too. Put `reqtape exec` in front of the command:
+
+```sh
+reqtape exec --set DB_PORT={mysql_port} -- php artisan queue:work --once
+reqtape run --set DB_PORT={mysql_port} 3c9e01ab       # replays it without the database
+```
+
+The command runs once, as usual, and reqtape exits with its exit code, so a cron entry or a supervisor program can be prefixed without other changes. It is recorded when it exits with anything but 0. Arguments and output are masked like the rest. `run` and `test` start the recorded command again, or the one given after `--`.
+
 ### Settings file
 
 Put the flags and the command in `reqtape.json`, and the commands get short: `reqtape record`, `reqtape run 8f3a12cd`.
@@ -56,7 +67,7 @@ Put the flags and the command in `reqtape.json`, and the commands get short: `re
 }
 ```
 
-Any flag of `record`, `run`, `test`, `reproduce`, `show` and `ui` can be used as a key. Flags on the command line win.
+Any flag of `record`, `exec`, `run`, `test`, `reproduce`, `show` and `ui` can be used as a key; `cmd` is only for the app. Flags on the command line win.
 
 ### Looking into a recording
 
@@ -144,7 +155,7 @@ To read HTTPS calls, reqtape creates a certificate authority when it starts. Its
 
 ### Other services
 
-`--tcp memcached=127.0.0.1:11211` records any service whose clients send a request and wait for the answer, without knowing its protocol. Pass its address to the app with `--set MEMCACHED_PORT={memcached_port}`. The bytes sent during a replay must be the same as in the recording. It cannot work for services whose login or requests contain random values. Logins are stored as they are sent, so prefer the flags above where one exists. Services with an HTTP API, such as Elasticsearch and S3, are covered as outbound calls.
+`--tcp memcached=127.0.0.1:11211` records any service whose clients send a request and wait for the answer, without knowing its protocol. Pass its address to the app with `--set MEMCACHED_PORT={memcached_port}`. The bytes sent during a replay must be the same as in the recording. It cannot work for services whose login or requests contain random values. Logins are stored as they are sent, so prefer the flags above where one exists. Services with an HTTP API, such as Elasticsearch and S3, and gRPC services are covered as outbound calls.
 
 ### Matching
 
@@ -183,7 +194,9 @@ reqtape record --keep '*-session,XSRF-TOKEN' ...     # Laravel
 - Local files, such as PHP session files, the clock and random values are not recorded.
 - Outbound calls are only captured if the HTTP client honors proxy variables. PHP streams (`file_get_contents`) do not. Guzzle, and so Laravel's `Http`, ignores them for `http://` URLs unless PHP runs on the command line, so a replay calls such a service for real. For `https://`, reqtape passes them to Guzzle under `php -S`, except with a router script on PHP 8.3 and older (`php artisan serve` uses one); start such apps with `php -S {app} -t public` instead. For Java, reqtape sets `JAVA_TOOL_OPTIONS`, which covers `java.net.http` and `HttpURLConnection`. Node.js needs a version that supports `NODE_USE_ENV_PROXY`. Go and .NET on Windows do not trust the generated certificate, and Go never proxies calls to localhost.
 - **Anything else the app sends during a replay is real.** That includes SMTP, raw sockets and the uncaptured clients above. For PHP, `mail()` and URL streams are disabled.
-- `LOAD DATA LOCAL` and WebSockets are not supported. Outbound calls over HTTP/2 only, such as gRPC, are not captured.
+- `LOAD DATA LOCAL` and WebSockets are not supported.
+- gRPC calls are recorded when they use TLS and send a single message, which covers unary calls and those whose answer is a stream. Calls that stream from the client, and gRPC without TLS, are not. Masking cannot see field names in gRPC messages, so it only finds values that look like secrets or that were recognized elsewhere in the recording, and it does not store compressed messages.
+- A long-running worker that handles many jobs, such as `queue:work` without `--once`, is recorded as one command when it ends, if it fails.
 - Only responses with a 5xx status are recorded. PHP answers a fatal error with 200 while `display_errors` is on, as it often is in development.
 
 ## Tests

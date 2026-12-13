@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/signal"
 	"runtime/debug"
+	"slices"
 	"strings"
 	"syscall"
 	"time"
@@ -104,12 +105,13 @@ func test(args []string) (int, error) {
 	if given := commandArgs(fs.Args()); len(given) > 0 {
 		command = given
 	}
-	if len(command) == 0 {
-		return 2, errors.New("a command that starts the app is required")
-	}
 	list, err := tape.List(*tests)
 	if err != nil {
 		return 2, err
+	}
+	// Recorded command lines start themselves; requests need the app.
+	if len(command) == 0 && slices.ContainsFunc(list, func(t *tape.Tape) bool { return !t.IsCommand() }) {
+		return 2, errors.New("a command that starts the app is required")
 	}
 	if len(list) == 0 {
 		return 2, fmt.Errorf("no tests in %s (see reqtape keep)", *tests)
@@ -146,7 +148,7 @@ func test(args []string) (int, error) {
 			problem = "asked for data that was not recorded: " + strings.Join(strings.Fields(res.Missing[0]), " ")
 		case t.Expect != 0 && res.Status != t.Expect:
 			problem = fmt.Sprintf("status %d, want %d", res.Status, t.Expect)
-		case t.Expect == 0 && res.Status >= 500:
+		case t.Expect == 0 && t.Failed(res.Status):
 			problem = fmt.Sprintf("status %d", res.Status)
 		}
 		if problem == "" {

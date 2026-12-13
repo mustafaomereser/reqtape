@@ -32,6 +32,7 @@ import (
 
 const usage = `Usage:
   reqtape record [flags] [-- cmd]         record requests; cmd starts the app
+  reqtape exec   [flags] -- cmd           run a command, such as a queue job, and record it if it fails
   reqtape env    [flags]                  print the environment the recorded app needs
   reqtape list   [--dir .reqtape]          list recordings
   reqtape show   <id>                     show what happened during a recording
@@ -73,6 +74,8 @@ func main() {
 	switch os.Args[1] {
 	case "record":
 		err = record(os.Args[2:])
+	case "exec":
+		code, err = execute(os.Args[2:])
 	case "env":
 		err = env(os.Args[2:])
 	case "list":
@@ -380,12 +383,16 @@ func run(args []string) (int, error) {
 	if fs.NArg() == 0 {
 		return 2, errors.New("recording ID required (see reqtape list)")
 	}
-	if given := commandArgs(fs.Args()[1:]); len(given) > 0 {
+	given := commandArgs(fs.Args()[1:])
+	if len(given) > 0 {
 		command = given
 	}
 	t, err := tape.Load(*c.dir, fs.Arg(0))
 	if err != nil {
 		return 2, err
+	}
+	if t.IsCommand() && len(given) > 0 {
+		t.Command = given // the command line has changed
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -423,6 +430,9 @@ func play(ctx context.Context, c common, t *tape.Tape, command []string, stderr 
 		addrs[name] = l.Addr().String()
 		go p.ServeTCP(l, name)
 	}
+	if t.IsCommand() {
+		command = t.Command
+	}
 	if len(command) > 0 {
 		outl, err := net.Listen("tcp", *c.outListen)
 		if err != nil {
@@ -458,6 +468,14 @@ func play(ctx context.Context, c common, t *tape.Tape, command []string, stderr 
 			}
 			env = append(env, clock...)
 		}
+		if t.IsCommand() {
+			argv := expand(command, addrs)
+			return p.RunCommand(func() (int, []byte, error) {
+				output := &head{}
+				code, err := runCommand(argv, env, io.MultiWriter(stderr, output), io.MultiWriter(stderr, output))
+				return code, output.b, err
+			})
+		}
 		app, err := proc.Start(ctx, *c.app, expand(command, addrs), env, nil, stderr)
 		if err != nil {
 			return nil, err
@@ -478,7 +496,11 @@ func report(t *tape.Tape, r *player.Result) int {
 	if r.SameBody {
 		body = "same"
 	}
-	fmt.Printf("%s %s\nrecorded: %d   now: %d   body: %s\n\n", t.Request.Method, t.Request.URI, t.Response.Status, r.Status, body)
+	if t.IsCommand() {
+		fmt.Printf("$ %s\nrecorded: exit %d   now: exit %d   output: %s\n\n", t.Request.URI, t.Response.Status, r.Status, body)
+	} else {
+		fmt.Printf("%s %s\nrecorded: %d   now: %d   body: %s\n\n", t.Request.Method, t.Request.URI, t.Response.Status, r.Status, body)
+	}
 	section := func(title string, items []string) {
 		if len(items) == 0 {
 			return
@@ -498,6 +520,7 @@ func report(t *tape.Tape, r *player.Result) int {
 	section("Matched with different values:", r.Loose)
 	section("Answered from traffic outside the request (may be stale):", r.Outside)
 	section("Recorded but not used this time:", r.Unused)
+	section("Never connected to, so the app may have used a real one (is --set missing?):", r.Unreached)
 	switch r.Verdict {
 	case player.Fixed:
 		fmt.Println("FIXED")

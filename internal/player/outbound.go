@@ -26,6 +26,9 @@ func (p *Player) Outbound() http.Handler {
 			maps.Copy(w.Header(), c.Header)
 			w.WriteHeader(c.Status)
 			w.Write(c.Body)
+			for k, v := range c.Trailer {
+				w.Header()[http.TrailerPrefix+k] = v
+			}
 		}
 		if c.Error != "" {
 			if c.Status != 0 {

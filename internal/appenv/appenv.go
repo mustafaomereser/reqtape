@@ -90,7 +90,7 @@ func Vars(dir, proxy string) ([]string, error) {
 	vars := []string{
 		"HTTP_PROXY=" + url, "HTTPS_PROXY=" + url, "NO_PROXY=",
 		"NODE_USE_ENV_PROXY=1", "NODE_EXTRA_CA_CERTS=" + ca,
-		"SSL_CERT_FILE=" + ca, "REQUESTS_CA_BUNDLE=" + ca, "CURL_CA_BUNDLE=" + ca,
+		"SSL_CERT_FILE=" + ca, "REQUESTS_CA_BUNDLE=" + ca, "CURL_CA_BUNDLE=" + ca, "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=" + ca,
 		"JAVA_TOOL_OPTIONS=" + strings.TrimSpace(os.Getenv("JAVA_TOOL_OPTIONS")+" "+java),
 		// The leading separator keeps PHP's own scan directory.
 		"PHP_INI_SCAN_DIR=" + os.Getenv("PHP_INI_SCAN_DIR") + string(os.PathListSeparator) + phpDir(dir),

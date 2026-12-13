@@ -157,7 +157,7 @@ func (r *Recorder) finish(body *bodyHead) {
 	t.ServerVersion = version
 	t.Databases, t.PostgresSettings, t.MongoSettings = r.databases(), settings, mongo
 	t.Response.Body, t.Response.Truncated = body.head, body.truncated
-	if !r.KeepAll && t.Response.Status < 500 {
+	if !r.KeepAll && !t.Failed(t.Response.Status) {
 		return
 	}
 	if c.rejected != "" {
@@ -279,11 +279,14 @@ func remember[T any](list []*T, v *T, same func(*T) bool) []*T {
 
 // bodyHead keeps the beginning of a response body.
 type bodyHead struct {
+	mu        sync.Mutex // a command writes from two pipes
 	head      []byte
 	truncated bool
 }
 
 func (b *bodyHead) Write(p []byte) (int, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
 	n := min(len(p), maxResponseBody-len(b.head))
 	b.head = append(b.head, p[:n]...)
 	b.truncated = b.truncated || n < len(p)

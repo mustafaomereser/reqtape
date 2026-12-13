@@ -27,7 +27,10 @@ type Tape struct {
 	ServerVersion string    `json:"server_version"`
 	Masked        bool      `json:"masked"`
 	// Expect is the status that "reqtape test" wants; 0 means anything but an error.
-	Expect   int      `json:"expect,omitempty"`
+	Expect int `json:"expect,omitempty"`
+	// Command is set for a recorded command line, with its placeholders. Its
+	// request is then "EXEC" and the command, and its status is the exit code.
+	Command  []string `json:"command,omitempty"`
 	Request  Request  `json:"request"`
 	Response Response `json:"response"`
 	Events   []*Event `json:"events"`
@@ -43,6 +46,18 @@ type Tape struct {
 	Background          []*Event    `json:"background,omitempty"`
 	BackgroundCalls     []*Call     `json:"background_calls,omitempty"`
 	BackgroundExchanges []*Exchange `json:"background_exchanges,omitempty"`
+}
+
+// IsCommand reports a recording of a command line rather than an HTTP request.
+func (t *Tape) IsCommand() bool { return len(t.Command) > 0 }
+
+// Failed reports whether status means failure for this kind of recording: an
+// exit code other than 0, or a server error.
+func (t *Tape) Failed(status int) bool {
+	if t.IsCommand() {
+		return status != 0
+	}
+	return status >= 500
 }
 
 type Request struct {
@@ -81,7 +96,8 @@ type Call struct {
 	Status      int         `json:"status,omitempty"`
 	Header      http.Header `json:"header,omitempty"`
 	Body        []byte      `json:"body,omitempty"`
-	Error       string      `json:"error,omitempty"` // connection failed or was cut short
+	Trailer     http.Header `json:"trailer,omitempty"` // gRPC sends its status here
+	Error       string      `json:"error,omitempty"`   // connection failed or was cut short
 	Timing
 }
 

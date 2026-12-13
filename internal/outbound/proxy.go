@@ -59,7 +59,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	secure := tls.Server(&bufferedConn{conn, rw.Reader}, &tls.Config{
-		NextProtos:     []string{"http/1.1"},
+		NextProtos:     []string{"h2", "http/1.1"}, // gRPC needs HTTP/2
 		GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) { return p.CA.leaf(host) },
 	})
 	newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -71,6 +71,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 // StripHopHeaders removes headers that only apply to a single connection.
 func StripHopHeaders(h http.Header) {
+	trailers := strings.EqualFold(h.Get("Te"), "trailers") // gRPC servers insist on it
 	for _, v := range h.Values("Connection") {
 		for name := range strings.SplitSeq(v, ",") {
 			h.Del(strings.TrimSpace(name))
@@ -79,6 +80,9 @@ func StripHopHeaders(h http.Header) {
 	for _, name := range []string{"Connection", "Proxy-Connection", "Keep-Alive", "Proxy-Authenticate",
 		"Proxy-Authorization", "Te", "Trailer", "Transfer-Encoding", "Upgrade"} {
 		h.Del(name)
+	}
+	if trailers {
+		h.Set("Te", "trailers")
 	}
 }
 

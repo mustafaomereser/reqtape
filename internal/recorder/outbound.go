@@ -74,6 +74,12 @@ func (r *Recorder) Outbound(transport http.RoundTripper) http.Handler {
 				http.NewResponseController(w).Flush()
 			}
 			if err == io.EOF {
+				if len(res.Trailer) > 0 {
+					rec.update(func(c *tape.Call) { c.Trailer = res.Trailer.Clone() })
+					for k, v := range res.Trailer {
+						w.Header()[http.TrailerPrefix+k] = v
+					}
+				}
 				rec.done()
 				return
 			}

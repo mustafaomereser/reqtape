@@ -51,16 +51,25 @@ func (m *masker) tape(t *tape.Tape, f fieldFunc) (*tape.Tape, error) {
 	visit := func(name string, v []byte) []byte { return f("", name, v) }
 	out := *t
 	out.Masked = true
-	out.Request.URI = uri(t.Request.URI, visit)
-	out.Request.Header = m.headers(t.Request.Header, visit)
-	out.Request.Body = document(t.Request.Body, t.Request.Header.Get("Content-Type"), visit)
-
-	body, err := decode(t.Response.Body, t.Response.Encoding)
-	if err != nil && !t.Response.Truncated {
-		return nil, fmt.Errorf("response: %w", err)
+	var err error
+	if t.IsCommand() {
+		out.Command = slices.Clone(t.Command)
+		for i, arg := range out.Command {
+			out.Command[i] = string(f("", "", []byte(arg)))
+		}
+		out.Request.URI = strings.Join(out.Command, " ")
+		out.Response.Body = f("", "", t.Response.Body) // output, plain text
+	} else {
+		out.Request.URI = uri(t.Request.URI, visit)
+		out.Request.Header = m.headers(t.Request.Header, visit)
+		out.Request.Body = document(t.Request.Body, t.Request.Header.Get("Content-Type"), visit)
+		body, err := decode(t.Response.Body, t.Response.Encoding)
+		if err != nil && !t.Response.Truncated {
+			return nil, fmt.Errorf("response: %w", err)
+		}
+		out.Response.Encoding = ""
+		out.Response.Body = document(body, t.Response.Type, visit)
 	}
-	out.Response.Encoding = ""
-	out.Response.Body = document(body, t.Response.Type, visit)
 
 	if out.Calls, err = m.calls(t.Calls, visit); err != nil {
 		return nil, err
@@ -92,6 +101,18 @@ func (m *masker) calls(list []*tape.Call, visit visitor) ([]*tape.Call, error) {
 			return nil, fmt.Errorf("outbound response: %w", err)
 		}
 		n.Header = m.headers(c.Header, visit)
+		n.Trailer = m.headers(c.Trailer, visit)
+		if isGRPC(c.Header.Get("Content-Type")) {
+			text := func(v []byte) []byte { return visit("", v) }
+			if n.RequestBody, err = grpcMessages(c.RequestBody, text); err != nil {
+				return nil, err
+			}
+			if n.Body, err = grpcMessages(body, text); err != nil {
+				return nil, err
+			}
+			out[i] = &n
+			continue
+		}
 		n.Body = document(body, c.Header.Get("Content-Type"), visit)
 		if !bytes.Equal(n.Body, c.Body) {
 			n.Header.Del("Content-Encoding")

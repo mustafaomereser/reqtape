@@ -14,9 +14,12 @@ import (
 	"net"
 	"net/http"
 	"reflect"
+	"slices"
 	"sync"
 
+	"github.com/mustafaomereser/reqtape/internal/mongowire"
 	"github.com/mustafaomereser/reqtape/internal/outbound"
+	"github.com/mustafaomereser/reqtape/internal/resp"
 	"github.com/mustafaomereser/reqtape/internal/tape"
 	"github.com/mustafaomereser/reqtape/internal/wire"
 )
@@ -41,6 +44,9 @@ type Result struct {
 	Loose    []string // matched although values differ
 	Outside  []string // answered from background traffic
 	Unused   []string // recorded but not used this time
+	// Unreached are recorded databases that the app did not connect to: it may
+	// have used a real one instead.
+	Unreached []string
 }
 
 type Player struct {
@@ -50,6 +56,7 @@ type Player struct {
 	streams []*tape.ExchangeMatcher
 	mu      sync.Mutex
 	active  bool // the request was sent; earlier traffic belongs to app startup
+	reached map[string]bool
 	res     Result
 }
 
@@ -84,12 +91,27 @@ func (p *Player) Run(ctx context.Context, app string) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	return p.judge(resp.StatusCode, body, sameBody(p.tape.Response, body, resp.Header.Get("Content-Encoding"))), nil
+}
 
+// RunCommand runs a recorded command line with run, which returns its exit code
+// and output, and judges the outcome.
+func (p *Player) RunCommand(run func() (int, []byte, error)) (*Result, error) {
+	p.mu.Lock()
+	p.active = true
+	p.mu.Unlock()
+	code, output, err := run()
+	if err != nil {
+		return nil, err
+	}
+	return p.judge(code, output, sameBody(tape.Response{Body: p.tape.Response.Body, Truncated: p.tape.Response.Truncated}, output, "")), nil
+}
+
+func (p *Player) judge(status int, body []byte, same bool) *Result {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	r := p.res
-	r.Status, r.Body = resp.StatusCode, body
-	r.SameBody = sameBody(p.tape.Response, body, resp.Header.Get("Content-Encoding"))
+	r.Status, r.Body, r.SameBody = status, body, same
 	for _, e := range p.matcher.Remaining() {
 		r.Unused = append(r.Unused, e.SQL)
 	}
@@ -101,20 +123,25 @@ func (p *Player) Run(ctx context.Context, app string) (*Result, error) {
 			r.Unused = append(r.Unused, describe(e.Service, e.Request))
 		}
 	}
+	for _, name := range p.usedDatabases() {
+		if !p.reached[name] {
+			r.Unreached = append(r.Unreached, name)
+		}
+	}
 	was, now := p.tape.Response.Status, r.Status
 	switch {
 	case len(r.Missing) > 0:
 		r.Verdict = Incomplete
-	case was >= 500 && now >= 500:
+	case p.tape.Failed(was) && p.tape.Failed(now):
 		r.Verdict = StillFails
-	case was >= 500:
+	case p.tape.Failed(was):
 		r.Verdict = Fixed
 	case was == now && r.SameBody:
 		r.Verdict = Same
 	default:
 		r.Verdict = Different
 	}
-	return &r, nil
+	return &r
 }
 
 // sameBody compares a new response body with the recorded one. Masking stores
@@ -139,6 +166,14 @@ func sameBody(was tape.Response, now []byte, encoding string) bool {
 
 // Serve answers for one of the recorded databases.
 func (p *Player) Serve(database string, l net.Listener) error {
+	l = &countingListener{Listener: l, accepted: func() {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.reached == nil {
+			p.reached = map[string]bool{}
+		}
+		p.reached[database] = true
+	}}
 	switch database {
 	case "mysql":
 		return p.ServeDB(l)
@@ -282,4 +317,37 @@ func (p *Player) answer(c wire.Command, status uint16) ([][]byte, bool) {
 	default:
 		return [][]byte{wire.OK(0, wire.StatusAfter(c.Query, status))}, false
 	}
+}
+
+// usedDatabases are those that the request used while it was recorded.
+func (p *Player) usedDatabases() []string {
+	var out []string
+	for _, e := range p.tape.Events {
+		name := "mysql"
+		switch {
+		case e.Op == mongowire.Op:
+			name = "mongo"
+		case e.Op == resp.Op:
+			name = "redis"
+		case tape.IsPostgres(e.Op):
+			name = "postgres"
+		}
+		if !slices.Contains(out, name) {
+			out = append(out, name)
+		}
+	}
+	return out
+}
+
+type countingListener struct {
+	net.Listener
+	accepted func()
+}
+
+func (l *countingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err == nil {
+		l.accepted()
+	}
+	return c, err
 }
