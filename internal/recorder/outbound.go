@@ -6,6 +6,9 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"net/http/httputil"
+	"strings"
+	"sync"
 	"time"
 
 	"github.com/mustafaomereser/reqtape/internal/outbound"
@@ -14,14 +17,38 @@ import (
 
 // Outbound forwards and records the calls the app makes to other services.
 func (r *Recorder) Outbound(transport http.RoundTripper) http.Handler {
+	tunnel := &httputil.ReverseProxy{Transport: transport, Rewrite: func(p *httputil.ProxyRequest) { p.Out.URL = p.In.URL }}
+	h2c := transport // gRPC without TLS speaks HTTP/2 without asking first
+	if t, ok := transport.(*http.Transport); ok {
+		c := t.Clone()
+		c.Protocols = new(http.Protocols)
+		c.Protocols.SetUnencryptedHTTP2(true)
+		h2c = c
+	}
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
-		body, err := io.ReadAll(io.LimitReader(req.Body, maxRequestBody+1))
-		if err != nil {
-			panic(http.ErrAbortHandler)
+		if isUpgrade(req) {
+			log.Printf("outbound WebSocket to %s: passed through, not recorded", req.URL.Host)
+			tunnel.ServeHTTP(w, req)
+			return
 		}
 		out := req.Clone(req.Context())
 		out.RequestURI = ""
+		// A gRPC call may stream both ways at once, with the app waiting for
+		// answers before it sends more, so its body is passed on as it comes.
+		streamed := isGRPC(req.Header)
+		var sent *limitedBuffer
+		var body []byte
+		if streamed {
+			sent = &limitedBuffer{r: req.Body, max: maxRequestBody, full: func() { r.reject("outbound request body too large") }}
+			out.Body, out.ContentLength = io.NopCloser(sent), -1
+		} else {
+			var err error
+			if body, err = io.ReadAll(io.LimitReader(req.Body, maxRequestBody+1)); err != nil {
+				panic(http.ErrAbortHandler)
+			}
+		}
 		switch {
+		case streamed:
 		case len(body) > maxRequestBody:
 			r.reject("outbound request body too large")
 			out.Body = io.NopCloser(io.MultiReader(bytes.NewReader(body), req.Body))
@@ -34,13 +61,19 @@ func (r *Recorder) Outbound(transport http.RoundTripper) http.Handler {
 			out.Header["User-Agent"] = nil // keep Go from adding its own
 		}
 
-		rec := r.startCall(&tape.Call{Method: req.Method, URL: req.URL.String(), RequestBody: body})
+		header := req.Header.Clone()
+		header.Del("Proxy-Authorization")
+		rec := r.startCall(&tape.Call{Method: req.Method, URL: req.URL.String(), RequestHeader: header, RequestBody: body})
 		if r.ReadOnly && req.Method != http.MethodGet && req.Method != http.MethodHead && req.Method != http.MethodOptions {
 			log.Printf("outbound %s %s: blocked, recording is read-only", req.Method, req.URL.Host)
 			rec.update(func(c *tape.Call) { c.Error = "blocked while recording read-only" })
 			panic(http.ErrAbortHandler)
 		}
-		res, err := transport.RoundTrip(out)
+		via := transport
+		if req.ProtoMajor == 2 && req.URL.Scheme == "http" {
+			via = h2c
+		}
+		res, err := via.RoundTrip(out)
 		if err != nil {
 			log.Printf("outbound %s %s: %v", req.Method, req.URL.Host, err)
 			rec.update(func(c *tape.Call) { c.Error = err.Error() })
@@ -74,6 +107,9 @@ func (r *Recorder) Outbound(transport http.RoundTripper) http.Handler {
 				http.NewResponseController(w).Flush()
 			}
 			if err == io.EOF {
+				if sent != nil {
+					rec.update(func(c *tape.Call) { c.RequestBody = sent.bytes() })
+				}
 				if len(res.Trailer) > 0 {
 					rec.update(func(c *tape.Call) { c.Trailer = res.Trailer.Clone() })
 					for k, v := range res.Trailer {
@@ -88,6 +124,41 @@ func (r *Recorder) Outbound(transport http.RoundTripper) http.Handler {
 			}
 		}
 	})
+}
+
+func isGRPC(h http.Header) bool {
+	return strings.HasPrefix(h.Get("Content-Type"), "application/grpc")
+}
+
+// limitedBuffer keeps a copy of what is read through it, up to max bytes.
+type limitedBuffer struct {
+	r    io.Reader
+	max  int
+	full func()
+
+	mu   sync.Mutex
+	buf  []byte
+	over bool
+}
+
+func (b *limitedBuffer) Read(p []byte) (int, error) {
+	n, err := b.r.Read(p)
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if !b.over && len(b.buf)+n > b.max {
+		b.over = true
+		b.full()
+	}
+	if !b.over {
+		b.buf = append(b.buf, p[:n]...)
+	}
+	return n, err
+}
+
+func (b *limitedBuffer) bytes() []byte {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return bytes.Clone(b.buf)
 }
 
 type callRecord struct {

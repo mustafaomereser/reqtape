@@ -46,6 +46,10 @@ func MapResponse(op byte, packets [][]byte, cell func(Column, []byte) []byte, me
 		case 0x00:
 			i++
 			continue
+		case 0xfb: // LOAD DATA LOCAL, followed by OK or an error
+			out[i] = append([]byte{0xfb}, message(packets[i][1:])...)
+			i++
+			continue
 		}
 		var cols []Column
 		for i++; i < len(packets) && !isEOF(packets[i]); i++ {

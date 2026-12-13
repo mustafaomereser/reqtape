@@ -98,9 +98,6 @@ func TestMySQL8(t *testing.T) {
 	reqtape := buildReplay(t, tmp)
 	set := []string{"--set", "DB_PORT={mysql_port}", "--set", "APP_PORT={app_port}", "--set", "DB_PASSWORD=mysql-hunter2"}
 	for name, command := range languages(t, tmp) {
-		if name == "ruby" {
-			continue // mysql2 can only log in to MySQL 8 over TLS, which the proxy does not offer
-		}
 		for scheme, prefix := range map[string]string{"plain": "", "tls": "tls+insecure://"} {
 			t.Run(name+"-"+scheme, func(t *testing.T) {
 				// Forgets the logins that the server has already checked.

@@ -24,17 +24,20 @@ type recordSettings struct {
 	db, pg, redis, mongo, upstreamCA, mask, keep *string
 	noMask                                       *bool
 	tcp                                          *settings
+	failOn                                       *textList
 }
 
 func recordFlags(fs *flag.FlagSet) recordSettings {
-	tcp := &settings{}
+	tcp, failOn := &settings{}, &textList{}
 	fs.Var(tcp, "tcp", "another service to record, as NAME=HOST:PORT, e.g. memcached=127.0.0.1:11211; repeatable, needs cmd")
+	fs.Var(failOn, "fail-on", `record a response that contains this text whatever its status, e.g. "Fatal error"; repeatable`)
 	return recordSettings{
 		tcp:        tcp,
+		failOn:     failOn,
 		db:         fs.String("db", "127.0.0.1:3306", "address of the real MySQL server; here and below, tls://HOST:PORT encrypts the connection and tls+insecure:// also accepts any certificate"),
 		pg:         fs.String("pg", "", "address of the real PostgreSQL server, e.g. 127.0.0.1:5432"),
-		redis:      fs.String("redis", "", "address of the real Redis server, e.g. 127.0.0.1:6379"),
-		mongo:      fs.String("mongo", "", "address of the real MongoDB server, e.g. 127.0.0.1:27017; the primary of a replica set"),
+		redis:      fs.String("redis", "", "address of the real Redis server, e.g. 127.0.0.1:6379, sentinel://HOST:PORT/NAME to find the master through Sentinel, or cluster://HOST:PORT for one node of a Redis Cluster"),
+		mongo:      fs.String("mongo", "", "address of the real MongoDB server, e.g. 127.0.0.1:27017; for a replica set, its members separated by commas"),
 		upstreamCA: fs.String("upstream-ca", "", "PEM file with extra CAs to trust for databases and outbound calls"),
 		noMask:     fs.Bool("no-mask", false, "store passwords, tokens and personal data as they are"),
 		mask:       fs.String("mask", "", "more fields to mask, comma separated: name or table.column, * allowed"),
@@ -79,7 +82,7 @@ func (f recordSettings) kit(c common, envDir string, readOnly bool) (*kit, error
 	if k.transport, err = upstream(roots, *c.outListen); err != nil {
 		return nil, err
 	}
-	if k.ca, err = outbound.NewCA(time.Now()); err != nil {
+	if k.ca, err = outbound.Load(time.Now()); err != nil {
 		return nil, err
 	}
 	if err := tape.Init(*c.dir); err != nil {
@@ -91,7 +94,7 @@ func (f recordSettings) kit(c common, envDir string, readOnly bool) (*kit, error
 	}
 	k.recorder = func() *recorder.Recorder {
 		r := &recorder.Recorder{Dir: *c.dir, DB: servers[0], Postgres: servers[1], Redis: servers[2], Mongo: servers[3],
-			ReadOnly: readOnly, Services: slices.Sorted(maps.Keys(k.others))}
+			ReadOnly: readOnly, Services: slices.Sorted(maps.Keys(k.others)), LocalTLS: k.ca.Local(), FailOn: *f.failOn}
 		if !*f.noMask {
 			r.Mask = func(t *tape.Tape) (masked *tape.Tape, err error) {
 				defer func() { // a recording is worth less than the site
@@ -118,6 +121,9 @@ func (k *kit) serve(r *recorder.Recorder, outl net.Listener, listen func(name st
 		}
 		addrs[d.Name] = l.Addr().String()
 		go func() { k.errc <- d.Serve(r, l) }()
+	}
+	if err := serveSentinel(addrs); err != nil {
+		return nil, err
 	}
 	go func() { k.errc <- (&outbound.Proxy{CA: k.ca, Handler: r.Outbound(k.transport)}).Serve(outl) }()
 	return addrs, nil

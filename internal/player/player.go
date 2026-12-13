@@ -6,9 +6,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/tls"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
+	"github.com/mustafaomereser/reqtape/internal/localtls"
 	"io"
 	"log"
 	"net"
@@ -58,6 +60,9 @@ type Player struct {
 	active  bool // the request was sent; earlier traffic belongs to app startup
 	reached map[string]bool
 	res     Result
+
+	// LocalTLS, if set, lets the app use TLS to reach the databases.
+	LocalTLS *tls.Config
 }
 
 func New(t *tape.Tape) *Player {
@@ -132,9 +137,9 @@ func (p *Player) judge(status int, body []byte, same bool) *Result {
 	switch {
 	case len(r.Missing) > 0:
 		r.Verdict = Incomplete
-	case p.tape.Failed(was) && p.tape.Failed(now):
+	case p.tape.FailedAt(was, p.tape.Response.Body) && p.tape.FailedAt(now, body):
 		r.Verdict = StillFails
-	case p.tape.Failed(was):
+	case p.tape.FailedAt(was, p.tape.Response.Body):
 		r.Verdict = Fixed
 	case was == now && r.SameBody:
 		r.Verdict = Same
@@ -178,11 +183,11 @@ func (p *Player) Serve(database string, l net.Listener) error {
 	case "mysql":
 		return p.ServeDB(l)
 	case "postgres":
-		return p.ServePostgres(l)
+		return p.ServePostgres(localtls.Listener(l, p.LocalTLS))
 	case "redis":
-		return p.ServeRedis(l)
+		return p.ServeRedis(localtls.Listener(l, p.LocalTLS))
 	case "mongo":
-		return p.ServeMongo(l)
+		return p.ServeMongo(localtls.Listener(l, p.LocalTLS))
 	}
 	return fmt.Errorf("unknown database %q", database)
 }
@@ -207,12 +212,26 @@ func (p *Player) serve(conn net.Conn) error {
 	if version == "" {
 		version = "8.0.0-reqtape"
 	}
-	if _, err := wire.WritePacket(conn, 0, wire.Greeting(version)); err != nil {
+	greeting := wire.Greeting(version)
+	if p.LocalTLS != nil {
+		greeting = wire.OfferTLS(greeting)
+	}
+	if _, err := wire.WritePacket(conn, 0, greeting); err != nil {
 		return err
 	}
 	hello, err := wire.ReadPacket(r)
 	if err != nil {
 		return err
+	}
+	if p.LocalTLS != nil && wire.AsksTLS(hello.Payload) {
+		secured, err := localtls.Server(conn, r, p.LocalTLS)
+		if err != nil {
+			return err
+		}
+		conn, r, w = secured, bufio.NewReader(secured), bufio.NewWriter(secured)
+		if hello, err = wire.ReadPacket(r); err != nil {
+			return err
+		}
 	}
 	if err := wire.RestrictClient(hello.Payload); err != nil {
 		wire.WritePacket(conn, hello.Seq+1, wire.Error("reqtape: "+err.Error()))
@@ -255,6 +274,16 @@ func (p *Player) serve(conn net.Conn) error {
 		for _, b := range packets {
 			if seq, err = wire.WritePacket(w, seq, b); err != nil {
 				return err
+			}
+			if len(b) > 0 && b[0] == 0xfb && (cmd.Op == wire.ComQuery || cmd.Op == wire.ComStmtExecute) {
+				if err := w.Flush(); err != nil { // LOAD DATA LOCAL: the file is read and dropped
+					return err
+				}
+				last, err := wire.RelayFile(r, nil)
+				if err != nil {
+					return err
+				}
+				seq = last + 1
 			}
 		}
 		if err := w.Flush(); err != nil {

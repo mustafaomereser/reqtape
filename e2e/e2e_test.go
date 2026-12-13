@@ -76,7 +76,11 @@ func start(t *testing.T, addr string, env []string, name string, args ...string)
 		}
 	}
 	t.Cleanup(stop)
-	for range 200 {
+	for i := range 200 {
+		if !proc.Listening(addr, i < 40) { // .NET's HttpListener crashes when reached while starting
+			time.Sleep(100 * time.Millisecond)
+			continue
+		}
 		if c, err := net.Dial("tcp", addr); err == nil {
 			c.Close()
 			return stop
@@ -465,16 +469,23 @@ func TestOutboundLanguages(t *testing.T) {
 
 	type recorded struct {
 		*session
-		id, api string
+		id  string
+		env []string
 	}
 	all := map[string]recorded{}
-	for name, command := range languages(t, tmp) {
-		apiURL := "API_URL=https://example.com"
+	clients := languages(t, tmp)
+	// file_get_contents(), without a router script, which PHP 8.3 would not prepend to
+	clients["php-streams"] = []string{"php", "-S", "{app}", "-t", "app/phpweb"}
+	for name, command := range clients {
+		env := []string{"API_URL=https://example.com"}
 		if (name == "go" || name == "csharp") && runtime.GOOS == "windows" {
-			apiURL = "API_URL=http://example.com" // SSL_CERT_FILE is ignored there
+			env[0] = "API_URL=http://example.com" // SSL_CERT_FILE is ignored there
+		}
+		if name == "php-streams" {
+			env = append(env, "PHP_STREAMS=1")
 		}
 		before := hits.Load()
-		s := record(t, reqtape, filepath.Join(tmp, "tapes-"+name), db, command, upstream, []string{apiURL}, "--upstream-ca", ca)
+		s := record(t, reqtape, filepath.Join(tmp, "tapes-"+name), db, command, upstream, env, "--upstream-ca", ca)
 		s.get(t, "/pay", 500)
 		id := s.newest(t, 1)
 		s.stopApp()
@@ -482,14 +493,14 @@ func TestOutboundLanguages(t *testing.T) {
 		if hits.Load() == before {
 			t.Fatalf("%s did not reach the API while recording", name)
 		}
-		all[name] = recorded{s, id, apiURL}
+		all[name] = recorded{s, id, env}
 	}
 	stopDB()
 	before := hits.Load()
 	for name, r := range all {
 		t.Run(name, func(t *testing.T) {
-			r.run(t, r.id, 1, []string{r.api}, "STILL FAILING")
-			r.run(t, r.id, 0, []string{r.api, "DEMO_MODE=fixed"}, "FIXED")
+			r.run(t, r.id, 1, r.env, "STILL FAILING")
+			r.run(t, r.id, 0, append(r.env, "DEMO_MODE=fixed"), "FIXED")
 		})
 	}
 	if n := hits.Load() - before; n != 0 {

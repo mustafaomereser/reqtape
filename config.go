@@ -14,7 +14,7 @@ import (
 const configFile = "reqtape.json"
 
 // configKeys are the flags that reqtape.json may set. Each command uses those it has.
-var configKeys = strings.Fields(`all allow-writes app db db-listen dir freeze-clock keep listen mask max-recordings mongo
+var configKeys = strings.Fields(`all allow-writes app db db-listen dir fail-on freeze-clock keep listen mask max-recordings mongo
 	mongo-listen no-mask notify out-listen per-failure pg pg-listen read-only redis redis-listen set tcp tests
 	timeout ui-listen upstream-ca workers`)
 
@@ -72,6 +72,10 @@ func applyConfig(fs *flag.FlagSet, b []byte) (command []string, err error) {
 		if f == nil {
 			continue // belongs to another command
 		}
+		if list, ok := f.Value.(*textList); ok {
+			*list = append(slices.Clone(*list), texts...)
+			continue
+		}
 		if list, ok := f.Value.(*settings); ok {
 			fromFlags := *list
 			*list = nil
@@ -95,3 +99,9 @@ func applyConfig(fs *flag.FlagSet, b []byte) (command []string, err error) {
 	}
 	return command, nil
 }
+
+// texts collects a repeated flag.
+type textList []string
+
+func (t *textList) String() string     { return strings.Join(*t, ", ") }
+func (t *textList) Set(v string) error { *t = append(*t, v); return nil }

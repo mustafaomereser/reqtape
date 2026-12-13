@@ -344,3 +344,19 @@ func (m *mapper) value(depth int) error {
 	}
 	return nil
 }
+
+// Confirms returns the command, in upper case, that a reply of a subscribed
+// connection confirms, such as UNSUBSCRIBE, or "" for a message.
+func Confirms(reply []byte) string {
+	v, err := parse(bufio.NewReader(bytes.NewReader(reply)), 0)
+	list, _ := v.([]any)
+	if err != nil || len(list) == 0 {
+		return ""
+	}
+	kind, _ := list[0].(string)
+	switch kind = strings.ToUpper(kind); kind {
+	case "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE":
+		return kind
+	}
+	return ""
+}

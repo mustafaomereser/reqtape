@@ -74,8 +74,10 @@ func readsRedis(args [][]byte) bool {
 
 // redisReadOnly handles one command at a time. Transactions are not passed on: at
 // EXEC, their commands are run one by one.
-func (r *Recorder) redisReadOnly(client, server net.Conn) error {
-	cr, sr, cw := bufio.NewReader(client), bufio.NewReader(server), bufio.NewWriter(client)
+// redisReadOnly runs commands that only read through call. For a cluster, self is
+// the address that reqtape presents as its only node.
+func (r *Recorder) redisReadOnly(client net.Conn, call func(args [][]byte, raw []byte) ([]byte, error), self string) error {
+	cr, cw := bufio.NewReader(client), bufio.NewWriter(client)
 	// run returns the reply to a command and whether it was made up.
 	run := func(args [][]byte, raw []byte) (reply []byte, assumed bool, err error) {
 		if !readsRedis(args) {
@@ -84,14 +86,8 @@ func (r *Recorder) redisReadOnly(client, server net.Conn) error {
 			}
 			return reply, true, nil
 		}
-		if _, err := server.Write(raw); err != nil {
-			return nil, false, err
-		}
-		for {
-			if reply, err = resp.ReadReply(sr); err != nil || reply[0] != '>' {
-				return reply, false, err
-			}
-		}
+		reply, err = call(args, raw)
+		return reply, false, err
 	}
 	type queued struct {
 		args [][]byte
@@ -111,6 +107,12 @@ func (r *Recorder) redisReadOnly(client, server net.Conn) error {
 		}
 		if len(args) == 0 {
 			continue
+		}
+		if self != "" {
+			if reply := resp.ClusterReply(args, self); reply != nil {
+				cw.Write(reply)
+				continue
+			}
 		}
 		in, name := r.begin(), resp.Name(args)
 		var reply []byte

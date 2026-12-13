@@ -85,3 +85,27 @@ func (ca *CA) leaf(host string) (*tls.Certificate, error) {
 	ca.leaves[host] = c
 	return c, nil
 }
+
+// Local is the TLS setup for reqtape's own servers on this machine, valid for
+// localhost and the loopback addresses whatever name the client asks for.
+func (ca *CA) Local() *tls.Config {
+	return &tls.Config{GetCertificate: func(*tls.ClientHelloInfo) (*tls.Certificate, error) {
+		ca.mu.Lock()
+		defer ca.mu.Unlock()
+		if c := ca.leaves[" local"]; c != nil {
+			return c, nil
+		}
+		tmpl := template("localhost", ca.at)
+		tmpl.KeyUsage = x509.KeyUsageDigitalSignature
+		tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
+		tmpl.DNSNames = []string{"localhost"}
+		tmpl.IPAddresses = []net.IP{net.IPv4(127, 0, 0, 1), net.IPv6loopback}
+		der, err := x509.CreateCertificate(rand.Reader, tmpl, ca.cert, &ca.key.PublicKey, ca.key)
+		if err != nil {
+			return nil, err
+		}
+		c := &tls.Certificate{Certificate: [][]byte{der}, PrivateKey: ca.key}
+		ca.leaves[" local"] = c
+		return c, nil
+	}}
+}

@@ -27,6 +27,7 @@ import (
 	"github.com/mustafaomereser/reqtape/internal/player"
 	"github.com/mustafaomereser/reqtape/internal/proc"
 	"github.com/mustafaomereser/reqtape/internal/recorder"
+	"github.com/mustafaomereser/reqtape/internal/resp"
 	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
@@ -34,6 +35,7 @@ const usage = `Usage:
   reqtape record [flags] [-- cmd]         record requests; cmd starts the app
   reqtape exec   [flags] -- cmd           run a command, such as a queue job, and record it if it fails
   reqtape env    [flags]                  print the environment the recorded app needs
+  reqtape trust  [--remove]               make Go and .NET on Windows, and Go on macOS, trust reqtape
   reqtape list   [--dir .reqtape]          list recordings
   reqtape show   <id>                     show what happened during a recording
   reqtape ui                              the same in the browser
@@ -52,7 +54,8 @@ For sites behind Cloudflare whose hosting cannot run reqtape:
 
 In cmd and --set, {app}, {app_port}, {mysql} and {mysql_port} are replaced with
 the addresses the app has to use. --pg adds {postgres} and {postgres_port},
---redis and --mongo work the same way, and --tcp NAME=... adds {NAME} and {NAME_port}.
+--redis and --mongo work the same way, --redis also adds {redis_sentinel}, a Sentinel
+that points to it, and --tcp NAME=... adds {NAME} and {NAME_port}.
 
 Flags and cmd can also come from reqtape.json in the current directory:
   {"cmd": ["php", "-S", "{app}"], "set": ["DB_PORT={mysql_port}"], "db": "127.0.0.1:3306"}
@@ -76,6 +79,8 @@ func main() {
 		err = record(os.Args[2:])
 	case "exec":
 		code, err = execute(os.Args[2:])
+	case "trust":
+		err = trust(os.Args[2:])
 	case "env":
 		err = env(os.Args[2:])
 	case "list":
@@ -127,6 +132,21 @@ func (s *settings) Set(v string) error {
 		return errors.New("expected KEY=VALUE")
 	}
 	*s = append(*s, v)
+	return nil
+}
+
+// serveSentinel gives apps configured for Redis Sentinel one that points to
+// reqtape's Redis, at {redis_sentinel}. It runs until reqtape ends.
+func serveSentinel(addrs map[string]string) error {
+	if addrs["redis"] == "" {
+		return nil
+	}
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return err
+	}
+	addrs["redis_sentinel"] = l.Addr().String()
+	go resp.ServeSentinel(l, addrs["redis"])
 	return nil
 }
 
@@ -266,6 +286,9 @@ func record(args []string) error {
 			return err
 		}
 		defer pool.Close()
+		// An app that calls itself during a request needs a second copy.
+		pool.Max = max(2**workers, *workers+4)
+		pool.Extra = func() (*proc.Worker, error) { return k.worker(ctx, newRecorder(), command, *c.set) }
 		handler = pool
 		fmt.Printf("HTTP  %s -> %d workers\n", *listen, *workers)
 	}
@@ -338,6 +361,25 @@ func upstream(roots *x509.CertPool, self string) (*http.Transport, error) {
 	return t, nil
 }
 
+func trust(args []string) error {
+	fs := flag.NewFlagSet("trust", flag.ExitOnError)
+	remove := fs.Bool("remove", false, "stop trusting reqtape's authority and delete it")
+	fs.Parse(args)
+	if *remove {
+		if err := outbound.Untrust(); err != nil {
+			return err
+		}
+		fmt.Println("reqtape's authority is no longer trusted, and was deleted")
+		return nil
+	}
+	cert, err := outbound.Trust()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("trusted: %s\nreqtape now uses this authority for every run. Its key is next to it, readable only by you;\n\"reqtape trust --remove\" undoes this.\n", cert)
+	return nil
+}
+
 func env(args []string) error {
 	fs := flag.NewFlagSet("env", flag.ExitOnError)
 	c := commonFlags(fs)
@@ -408,6 +450,15 @@ func run(args []string) (int, error) {
 // play sends the recorded request to the app, which it starts if there is a command.
 func play(ctx context.Context, c common, t *tape.Tape, command []string, stderr io.Writer) (*player.Result, error) {
 	p := player.New(t)
+	now := time.Now()
+	if *c.freeze {
+		now = t.Time
+	}
+	ca, err := outbound.Load(now)
+	if err != nil {
+		return nil, err
+	}
+	p.LocalTLS = ca.Local()
 	addrs := map[string]string{"app": *c.app}
 	for _, name := range t.Databases {
 		if c.listen[name] == nil {
@@ -420,6 +471,9 @@ func play(ctx context.Context, c common, t *tape.Tape, command []string, stderr 
 		defer l.Close()
 		addrs[name] = l.Addr().String()
 		go p.Serve(name, l)
+	}
+	if err := serveSentinel(addrs); err != nil {
+		return nil, err
 	}
 	for _, name := range t.Services {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -439,14 +493,6 @@ func play(ctx context.Context, c common, t *tape.Tape, command []string, stderr 
 			return nil, err
 		}
 		defer outl.Close()
-		now := time.Now()
-		if *c.freeze {
-			now = t.Time
-		}
-		ca, err := outbound.NewCA(now)
-		if err != nil {
-			return nil, err
-		}
 		go (&outbound.Proxy{CA: ca, Handler: p.Outbound()}).Serve(outl)
 		if err := tape.Init(*c.dir); err != nil {
 			return nil, err

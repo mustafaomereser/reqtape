@@ -33,3 +33,16 @@ func TestKeep(t *testing.T) {
 		}
 	}
 }
+
+func TestOutboundHeaders(t *testing.T) {
+	in := &tape.Tape{Request: tape.Request{Method: "GET", URI: "/"}, Calls: []*tape.Call{{Method: "GET", URL: "https://api.test/",
+		RequestHeader: http.Header{"Authorization": {"Bearer sk-live-0123456789"}, "X-Api-Key": {"key-abcdef123456"}, "Accept": {"application/json"}}}}}
+	out, err := Tape(in, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := out.Calls[0].RequestHeader
+	if strings.Contains(h.Get("Authorization"), "0123456789") || strings.Contains(h.Get("X-Api-Key"), "abcdef123456") || h.Get("Accept") != "application/json" {
+		t.Errorf("headers: %v", h)
+	}
+}

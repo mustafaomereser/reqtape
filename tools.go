@@ -148,7 +148,7 @@ func test(args []string) (int, error) {
 			problem = "asked for data that was not recorded: " + strings.Join(strings.Fields(res.Missing[0]), " ")
 		case t.Expect != 0 && res.Status != t.Expect:
 			problem = fmt.Sprintf("status %d, want %d", res.Status, t.Expect)
-		case t.Expect == 0 && t.Failed(res.Status):
+		case t.Expect == 0 && t.FailedAt(res.Status, res.Body):
 			problem = fmt.Sprintf("status %d", res.Status)
 		}
 		if problem == "" {

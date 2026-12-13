@@ -5,6 +5,7 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"github.com/mustafaomereser/reqtape/internal/localtls"
 	"io"
 	"log"
 	"net"
@@ -18,6 +19,7 @@ import (
 
 // ServePostgres runs the PostgreSQL proxy.
 func (r *Recorder) ServePostgres(l net.Listener) error {
+	l = localtls.Listener(l, r.LocalTLS)
 	for {
 		conn, err := l.Accept()
 		if err != nil {
@@ -45,6 +47,16 @@ func (r *Recorder) proxyPostgres(client net.Conn) error {
 		code, raw, err := pgwire.ReadStartup(cr)
 		if err != nil {
 			return nil // port checks connect and leave
+		}
+		if code == pgwire.SSLRequest && r.LocalTLS != nil {
+			if _, err := client.Write([]byte{'S'}); err != nil {
+				return err
+			}
+			if client, err = localtls.Server(client, cr, r.LocalTLS); err != nil {
+				return err
+			}
+			cr = bufio.NewReader(client)
+			continue
 		}
 		if code == pgwire.SSLRequest || code == pgwire.GSSRequest {
 			if _, err := client.Write([]byte{'N'}); err != nil { // encryption is not available

@@ -3,6 +3,7 @@ package player
 import (
 	"bufio"
 	"encoding/binary"
+	"github.com/mustafaomereser/reqtape/internal/localtls"
 	"maps"
 	"net"
 	"regexp"
@@ -57,6 +58,17 @@ func (c *pgConn) serve(conn net.Conn) error {
 		}
 		if code == pgwire.CancelRequest {
 			return nil
+		}
+		if code == pgwire.SSLRequest && c.p.LocalTLS != nil {
+			if _, err := conn.Write([]byte{'S'}); err != nil {
+				return err
+			}
+			secured, err := localtls.Server(conn, c.r, c.p.LocalTLS)
+			if err != nil {
+				return err
+			}
+			conn, c.r, c.w = secured, bufio.NewReader(secured), bufio.NewWriter(secured)
+			continue
 		}
 		if code != pgwire.SSLRequest && code != pgwire.GSSRequest {
 			break

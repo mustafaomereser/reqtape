@@ -4,6 +4,7 @@ package recorder
 import (
 	"bufio"
 	"bytes"
+	"crypto/tls"
 	"errors"
 	"io"
 	"log"
@@ -13,6 +14,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -46,6 +48,10 @@ type Recorder struct {
 	Saved func(*tape.Tape)
 	// Mask turns a recording into what may be written to disk; nil keeps it as it is.
 	Mask func(*tape.Tape) (*tape.Tape, error)
+	// FailOn are texts that make a response a failure whatever its status.
+	FailOn []string
+	// LocalTLS, if set, lets the app use TLS to reach the proxies.
+	LocalTLS *tls.Config
 
 	// Requests are handled one at a time: for now that is how traffic is
 	// attributed to the right request.
@@ -78,7 +84,16 @@ func (c *capture) grow(n int) {
 
 // Handler forwards requests to app and records them.
 func (r *Recorder) Handler(app *url.URL) http.Handler {
+	passThrough := &httputil.ReverseProxy{Rewrite: func(p *httputil.ProxyRequest) {
+		p.SetURL(app)
+		p.Out.Host = p.In.Host
+		p.SetXForwarded()
+	}}
 	return http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		if isUpgrade(req) {
+			passThrough.ServeHTTP(w, req) // WebSockets are not recorded
+			return
+		}
 		r.serial.Lock()
 		defer r.serial.Unlock()
 
@@ -157,7 +172,13 @@ func (r *Recorder) finish(body *bodyHead) {
 	t.ServerVersion = version
 	t.Databases, t.PostgresSettings, t.MongoSettings = r.databases(), settings, mongo
 	t.Response.Body, t.Response.Truncated = body.head, body.truncated
-	if !r.KeepAll && !t.Failed(t.Response.Status) {
+	for _, text := range r.FailOn {
+		if !t.Failed(t.Response.Status) && bytes.Contains(body.head, []byte(text)) {
+			t.FailText = text
+			break
+		}
+	}
+	if !r.KeepAll && !t.FailedAt(t.Response.Status, t.Response.Body) {
 		return
 	}
 	if c.rejected != "" {
@@ -321,6 +342,7 @@ func (r *Recorder) proxyDB(client net.Conn) error {
 		return err
 	}
 	cr, sr, server := user.r, login.r, login.conn
+	client = user.conn // TLS may have started
 	cw := bufio.NewWriter(client)
 	if r.ReadOnly {
 		if err := mysqlReadOnly(server, sr); err != nil {
@@ -381,7 +403,7 @@ func (r *Recorder) proxyDB(client net.Conn) error {
 			}
 			return err
 		}
-		err = wire.ReadResponse(sr, cmd.Op, func(q wire.Packet) error {
+		emit := func(q wire.Packet) error {
 			if size += len(q.Payload); size <= maxEventBytes {
 				e.Response = append(e.Response, q.Payload)
 			}
@@ -393,7 +415,25 @@ func (r *Recorder) proxyDB(client net.Conn) error {
 				return cw.Flush()
 			}
 			return nil
-		})
+		}
+		for {
+			err = wire.ReadResponse(sr, cmd.Op, emit)
+			if !errors.Is(err, wire.ErrLocalFile) {
+				break
+			}
+			// The file goes to the server but not into the recording.
+			if err = release(); err == nil {
+				err = cw.Flush()
+			}
+			var last byte
+			if err == nil {
+				last, err = wire.RelayFile(cr, server)
+			}
+			if err != nil {
+				break
+			}
+			seq = last + 1
+		}
 		if err == nil {
 			if cmd.Op == wire.ComStmtPrepare {
 				session.Prepared(cmd.Query, e.Response)
@@ -420,4 +460,8 @@ func (r *Recorder) proxyDB(client net.Conn) error {
 			}
 		}
 	}
+}
+
+func isUpgrade(r *http.Request) bool {
+	return r.Header.Get("Upgrade") != "" && strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
 }

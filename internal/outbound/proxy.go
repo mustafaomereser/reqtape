@@ -6,7 +6,6 @@ import (
 	"bufio"
 	"crypto/tls"
 	"io"
-	"log"
 	"net"
 	"net/http"
 	"strings"
@@ -31,7 +30,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			http.Error(w, "reqtape: this is an HTTP proxy", http.StatusBadRequest)
 			return
 		}
-		StripHopHeaders(r.Header)
+		if !isUpgrade(r) { // the handler must see that it is a WebSocket
+			StripHopHeaders(r.Header)
+		}
 		p.Handler.ServeHTTP(w, r)
 		return
 	}
@@ -51,11 +52,23 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		conn.Close()
 		return
 	}
-	if b, err := rw.Reader.Peek(1); err != nil || b[0] != 0x16 { // TLS handshake record
-		if err == nil {
-			log.Printf("closed non-TLS tunnel to %s: not supported", r.Host)
-		}
+	b, err := rw.Reader.Peek(1)
+	if err != nil {
 		conn.Close()
+		return
+	}
+	if b[0] != 0x16 { // not a TLS handshake: HTTP/1 or, for gRPC without TLS, HTTP/2
+		plain := newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.URL.Scheme, r.URL.Host = "http", strings.TrimSuffix(authority, ":80")
+			if !isUpgrade(r) {
+				StripHopHeaders(r.Header)
+			}
+			p.Handler.ServeHTTP(w, r)
+		}))
+		plain.Protocols = new(http.Protocols)
+		plain.Protocols.SetHTTP1(true)
+		plain.Protocols.SetUnencryptedHTTP2(true)
+		plain.Serve(&singleListener{conn: &bufferedConn{conn, rw.Reader}})
 		return
 	}
 	secure := tls.Server(&bufferedConn{conn, rw.Reader}, &tls.Config{
@@ -64,7 +77,9 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	})
 	newServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		r.URL.Scheme, r.URL.Host = "https", authority
-		StripHopHeaders(r.Header)
+		if !isUpgrade(r) { // the handler must see that it is a WebSocket
+			StripHopHeaders(r.Header)
+		}
 		p.Handler.ServeHTTP(w, r)
 	})).Serve(&singleListener{conn: secure})
 }
@@ -108,3 +123,7 @@ func (l *singleListener) Accept() (net.Conn, error) {
 }
 func (l *singleListener) Close() error   { return nil }
 func (l *singleListener) Addr() net.Addr { return &net.TCPAddr{} }
+
+func isUpgrade(r *http.Request) bool {
+	return r.Header.Get("Upgrade") != "" && strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
+}

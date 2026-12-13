@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/mustafaomereser/reqtape/internal/tape"
 )
@@ -132,6 +133,138 @@ func TestGRPC(t *testing.T) {
 			}
 			replay(1, "STILL FAILING")
 			replay(0, "FIXED", "DEMO_MODE=fixed")
+		})
+	}
+	if hits.Load() != before {
+		t.Error("a replay reached the real service")
+	}
+}
+
+// grpcAPI answers /users.Users/Get with one message and /users.Users/Chat with
+// one message for each it receives, as soon as it receives it. User 2 is not
+// found.
+func grpcAPI(hits *atomic.Int32) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "application/grpc")
+		w.Header().Set("Trailer", "Grpc-Status, Grpc-Message")
+		status := "0"
+		defer func() { w.Header().Set("Grpc-Status", status) }()
+		rc := http.NewResponseController(w)
+		rc.EnableFullDuplex()
+		for {
+			head := make([]byte, 5)
+			if _, err := io.ReadFull(r.Body, head); err != nil {
+				return
+			}
+			msg := make([]byte, binary.BigEndian.Uint32(head[1:]))
+			if _, err := io.ReadFull(r.Body, msg); err != nil {
+				return
+			}
+			text := string(msg[2:])
+			if text == "user 2" {
+				status = "5"
+				w.Header().Set("Grpc-Message", "user 2 was deleted")
+				return
+			}
+			w.Write(grpcFrame("re: " + text))
+			rc.Flush()
+		}
+	})
+}
+
+// Calls that stream both ways, with the app waiting for each answer, and gRPC
+// without TLS.
+func TestGRPCStreams(t *testing.T) {
+	python := os.Getenv("REQTAPE_PYTHON")
+	if python == "" {
+		python = "python"
+	}
+	if exec.Command(python, "-c", "import grpc").Run() != nil {
+		t.Skip("grpcio is not installed")
+	}
+	var hits atomic.Int32
+	secure := httptest.NewUnstartedServer(grpcAPI(&hits))
+	secure.EnableHTTP2 = true
+	secure.StartTLS()
+	defer secure.Close()
+	plainL := listen(t)
+	plain := &http.Server{Handler: grpcAPI(&hits), Protocols: new(http.Protocols)}
+	plain.Protocols.SetUnencryptedHTTP2(true)
+	go plain.Serve(plainL)
+	defer plain.Close()
+
+	tmp := t.TempDir()
+	reqtape := buildReplay(t, tmp)
+	ca := filepath.Join(tmp, "api.pem")
+	os.WriteFile(ca, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: secure.Certificate().Raw}), 0o600)
+	mapping := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		up, err := net.Dial("tcp", secure.Listener.Addr().String())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		conn, _, _ := http.NewResponseController(w).Hijack()
+		io.WriteString(conn, "HTTP/1.1 200 OK\r\n\r\n")
+		go func() { io.Copy(up, conn); up.Close() }()
+		go func() { io.Copy(conn, up); conn.Close() }()
+	}))
+	defer mapping.Close()
+	app := []string{python, "app/python/grpcapp.py"}
+
+	cases := map[string]struct {
+		path string
+		set  []string
+	}{
+		"chat":       {"/chat", []string{"GRPC_TARGET=example.com:443"}},
+		"plain-get":  {"/user", []string{"GRPC_TARGET=" + plainL.Addr().String(), "GRPC_PLAIN=1"}},
+		"plain-chat": {"/chat", []string{"GRPC_TARGET=" + plainL.Addr().String(), "GRPC_PLAIN=1"}},
+	}
+	flags := func(set []string) []string {
+		out := []string{"--set", "APP_PORT={app_port}"}
+		for _, s := range set {
+			out = append(out, "--set", s)
+		}
+		return out
+	}
+	ids := map[string]string{}
+	for name, c := range cases {
+		tapes, front := filepath.Join(tmp, "tapes-"+name), freeAddr(t)
+		args := append(append([]string{"record", "--workers", "1", "--dir", tapes, "--listen", front, "--upstream-ca", ca}, flags(c.set)...), "--")
+		stop := start(t, front, []string{"HTTPS_PROXY=" + mapping.URL, "NO_PROXY="}, reqtape, append(args, app...)...)
+		res, err := (&http.Client{Timeout: 20 * time.Second}).Get("http://" + front + c.path + "?id=1")
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		body, _ := io.ReadAll(res.Body)
+		res.Body.Close()
+		want := "re: user 1"
+		if c.path == "/chat" {
+			want = "re: hello,re: user 1"
+		}
+		if res.StatusCode != 200 || !strings.Contains(string(body), want) {
+			t.Fatalf("%s: %d %q", name, res.StatusCode, body)
+		}
+		s := &session{front: front, tapes: tapes}
+		s.get(t, c.path+"?id=2", 500)
+		ids[name] = s.newest(t, 1)
+		stop()
+	}
+
+	secure.Close()
+	plain.Close()
+	before := hits.Load()
+	for name, c := range cases {
+		t.Run(name, func(t *testing.T) {
+			for mode, want := range map[string]string{"": "STILL FAILING", "fixed": "FIXED"} {
+				args := append(append([]string{"run", "--dir", filepath.Join(tmp, "tapes-"+name), "--app", freeAddr(t), "--out-listen", freeAddr(t)}, flags(c.set)...), ids[name], "--")
+				cmd := exec.Command(reqtape, append(args, app...)...)
+				cmd.Env = append(os.Environ(), "DEMO_MODE="+mode)
+				out, _ := cmd.CombinedOutput()
+				if !strings.Contains(string(out), "\n"+want) {
+					t.Errorf("mode %q: want %s\n%s", mode, want, out)
+				}
+			}
 		})
 	}
 	if hits.Load() != before {

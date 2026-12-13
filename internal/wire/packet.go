@@ -82,6 +82,30 @@ const (
 
 var ErrUnsupported = errors.New("unsupported protocol feature")
 
+// ErrLocalFile ends a response that asks the client for a file, for LOAD DATA
+// LOCAL. The client sends it, and then the rest of the response follows.
+var ErrLocalFile = errors.New("the server asks for a local file")
+
+// RelayFile passes the file that a client sends for LOAD DATA LOCAL to the
+// server, or to nowhere when server is nil. It returns the sequence number of
+// the client's last packet.
+func RelayFile(client *bufio.Reader, server io.Writer) (byte, error) {
+	for {
+		p, err := ReadPacket(client)
+		if err != nil {
+			return 0, err
+		}
+		if server != nil {
+			if _, err := WritePacket(server, p.Seq, p.Payload); err != nil {
+				return 0, err
+			}
+		}
+		if len(p.Payload) == 0 {
+			return p.Seq, nil
+		}
+	}
+}
+
 // HasResponse is false for commands the server never answers.
 func HasResponse(cmd byte) bool {
 	return cmd != ComStmtClose && cmd != ComStmtLongData && cmd != ComQuit
@@ -127,7 +151,7 @@ func ReadResponse(r *bufio.Reader, cmd byte, emit func(Packet) error) error {
 			case 0xff:
 				return nil
 			case 0xfb:
-				return fmt.Errorf("%w: LOAD DATA LOCAL", ErrUnsupported)
+				return ErrLocalFile
 			case 0x00:
 				status = okStatus(b)
 			default:

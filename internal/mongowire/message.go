@@ -235,3 +235,28 @@ func (m *Message) Outside() (*Message, error) {
 	out.Raw = raw.Bytes()
 	return out, nil
 }
+
+// AskPrimary asks a member of a replica set whether it is the primary, and
+// which member is, if it knows. hello needs no login.
+func AskPrimary(conn io.ReadWriter) (primary bool, known string, err error) {
+	if err := Write(conn, &Message{ID: 1, Doc: Document(Int("hello", 1), String("$db", "admin"))}); err != nil {
+		return false, "", err
+	}
+	m, err := Read(conn)
+	if err != nil {
+		return false, "", err
+	}
+	list, err := Elements(m.Doc)
+	if err != nil {
+		return false, "", err
+	}
+	for _, e := range list {
+		switch e.Name {
+		case "isWritablePrimary", "ismaster":
+			primary = primary || e.Number() != 0
+		case "primary":
+			known = e.Text()
+		}
+	}
+	return primary, known, nil
+}

@@ -43,7 +43,7 @@ func Write(dir string, ca []byte, replaying bool) error {
 	}
 	ini += "auto_prepend_file=\"" + filepath.ToSlash(prepend) + "\"\n"
 	if replaying {
-		ini += "allow_url_fopen=Off\nSMTP=127.0.0.1\nsmtp_port=1\nsendmail_path=\"reqtape-mail-disabled\"\n"
+		ini += "SMTP=127.0.0.1\nsmtp_port=1\nsendmail_path=\"reqtape-mail-disabled\"\n"
 	}
 	return os.WriteFile(filepath.Join(phpDir(dir), "reqtape.ini"), []byte(ini), 0o644)
 }
@@ -62,6 +62,12 @@ foreach (['HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy'] as $reqtapeName)
     }
 }
 unset($reqtapeName, $reqtapeValue);
+// URL streams such as file_get_contents() ignore proxy variables, but use the
+// default context when the call has no context of its own.
+if (($reqtapeProxy = parse_url((string) getenv('HTTPS_PROXY'))) && isset($reqtapeProxy['host'], $reqtapeProxy['port'])) {
+    stream_context_set_default(['http' => ['proxy' => 'tcp://' . $reqtapeProxy['host'] . ':' . $reqtapeProxy['port'], 'request_fulluri' => true]]);
+}
+unset($reqtapeProxy);
 `
 	if php, err := exec.LookPath("php"); err == nil {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -90,7 +96,7 @@ func Vars(dir, proxy string) ([]string, error) {
 	vars := []string{
 		"HTTP_PROXY=" + url, "HTTPS_PROXY=" + url, "NO_PROXY=",
 		"NODE_USE_ENV_PROXY=1", "NODE_EXTRA_CA_CERTS=" + ca,
-		"SSL_CERT_FILE=" + ca, "REQUESTS_CA_BUNDLE=" + ca, "CURL_CA_BUNDLE=" + ca, "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=" + ca,
+		"SSL_CERT_FILE=" + ca, "REQUESTS_CA_BUNDLE=" + ca, "CURL_CA_BUNDLE=" + ca, "GRPC_DEFAULT_SSL_ROOTS_FILE_PATH=" + ca, "PGSSLROOTCERT=" + ca,
 		"JAVA_TOOL_OPTIONS=" + strings.TrimSpace(os.Getenv("JAVA_TOOL_OPTIONS")+" "+java),
 		// The leading separator keeps PHP's own scan directory.
 		"PHP_INI_SCAN_DIR=" + os.Getenv("PHP_INI_SCAN_DIR") + string(os.PathListSeparator) + phpDir(dir),

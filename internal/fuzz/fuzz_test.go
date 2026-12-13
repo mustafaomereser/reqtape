@@ -179,3 +179,16 @@ func FuzzGRPC(f *testing.F) {
 		}
 	})
 }
+
+// Redis Cluster layouts and subscription replies come from servers.
+func FuzzRedisReplies(f *testing.F) {
+	f.Add([]byte("*1\r\n*3\r\n:0\r\n:16383\r\n*2\r\n$9\r\n127.0.0.1\r\n:7000\r\n"))
+	f.Add([]byte("*3\r\n$9\r\nsubscribe\r\n$4\r\njobs\r\n:1\r\n"))
+	f.Add([]byte(">3\r\n$7\r\nmessage\r\n$4\r\njobs\r\n$2\r\nhi\r\n"))
+	f.Fuzz(func(t *testing.T, b []byte) {
+		resp.ParseSlots(b, "127.0.0.1")
+		resp.Confirms(b)
+		resp.KeyIndex(bytes.Fields(b))
+		resp.Slot(b)
+	})
+}

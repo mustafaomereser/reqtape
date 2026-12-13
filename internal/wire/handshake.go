@@ -10,7 +10,6 @@ import (
 // Capabilities that change the response format are negotiated away, so that
 // recorded bytes can be replayed to any client.
 const maskedCaps uint32 = 1<<5 | // COMPRESS
-	1<<7 | // LOCAL_FILES
 	1<<11 | // SSL
 	1<<23 | // SESSION_TRACK
 	1<<24 | // DEPRECATE_EOF
@@ -44,17 +43,13 @@ func RestrictClient(b []byte) error {
 	if len(b) < 32 {
 		return errors.New("short client handshake")
 	}
-	caps := binary.LittleEndian.Uint32(b)
-	if caps&(1<<11) != 0 {
-		return errors.New("client requires SSL; disable it for the app's connection to the proxy")
-	}
-	binary.LittleEndian.PutUint32(b, caps&^maskedCaps)
+	binary.LittleEndian.PutUint32(b, binary.LittleEndian.Uint32(b)&^maskedCaps)
 	return nil
 }
 
 // Greeting is the reqtape server's greeting. Passwords are not checked.
 func Greeting(version string) []byte {
-	const caps uint32 = 1 | 2 | 4 | 8 | 1<<8 | 1<<9 | 1<<13 | 1<<15 | 1<<16 | 1<<17 | 1<<18 | 1<<19 | 1<<20 | 1<<21
+	const caps uint32 = 1 | 2 | 4 | 8 | 1<<7 | 1<<8 | 1<<9 | 1<<13 | 1<<15 | 1<<16 | 1<<17 | 1<<18 | 1<<19 | 1<<20 | 1<<21
 	b := append([]byte{10}, version...)
 	b = append(b, 0, 1, 0, 0, 0)
 	b = append(b, "replay00"...)
@@ -123,6 +118,21 @@ func Nonce(greeting []byte) []byte {
 		return nil
 	}
 	return append(append([]byte(nil), greeting[first:first+8]...), greeting[second:second+12]...)
+}
+
+// OfferTLS marks a greeting as offering TLS.
+func OfferTLS(greeting []byte) []byte {
+	out := append([]byte(nil), greeting...)
+	if lo := bytes.IndexByte(out, 0) + 14; lo >= 14 && len(out) >= lo+2 {
+		binary.LittleEndian.PutUint16(out[lo:], binary.LittleEndian.Uint16(out[lo:])|1<<11)
+	}
+	return out
+}
+
+// AsksTLS reports a client's short handshake that asks to switch to TLS before
+// it sends the rest.
+func AsksTLS(hello []byte) bool {
+	return len(hello) == 32 && binary.LittleEndian.Uint32(hello)&(1<<11) != 0
 }
 
 // WithTLS marks a client handshake as belonging to a connection with TLS.

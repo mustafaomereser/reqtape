@@ -3,6 +3,7 @@ package recorder
 import (
 	"bufio"
 	"errors"
+	"github.com/mustafaomereser/reqtape/internal/localtls"
 	"io"
 	"log"
 	"net"
@@ -15,6 +16,7 @@ import (
 
 // ServeMongo runs the MongoDB proxy.
 func (r *Recorder) ServeMongo(l net.Listener) error {
+	l = localtls.Listener(l, r.LocalTLS)
 	for {
 		conn, err := l.Accept()
 		if err != nil {

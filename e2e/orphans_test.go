@@ -2,28 +2,31 @@ package e2e
 
 import (
 	"net"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
 	"time"
 )
 
-// Killing reqtape with SIGKILL must not leave the app running.
+// Killing reqtape with SIGKILL must not leave the app running, nor what the app
+// started.
 func TestKilled(t *testing.T) {
 	python, err := exec.LookPath("python3")
-	if runtime.GOOS != "linux" || err != nil {
-		t.Skip("needs Linux and python3")
+	if runtime.GOOS == "windows" || err != nil {
+		t.Skip("needs Unix and python3")
 	}
 	tmp := t.TempDir()
 	reqtape := buildReplay(t, tmp)
-	front := freeAddr(t)
-	cmd := exec.Command(reqtape, "record", "--workers", "1", "--dir", filepath.Join(tmp, "tapes"), "--listen", front, "--",
-		python, "-m", "http.server", "--bind", "127.0.0.1", "{app_port}")
+	front, portFile := freeAddr(t), filepath.Join(tmp, "port")
+	// The app starts a child of its own, with a marker to find it by.
+	script := "echo {app_port} > " + portFile + "; sleep 3071 & exec " + python + " -m http.server --bind 127.0.0.1 {app_port}"
+	cmd := exec.Command(reqtape, "record", "--workers", "1", "--dir", filepath.Join(tmp, "tapes"), "--listen", front, "--", "sh", "-c", script)
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
 	}
-	var appAddr string
 	for range 100 {
 		if c, err := net.Dial("tcp", front); err == nil {
 			c.Close()
@@ -31,23 +34,30 @@ func TestKilled(t *testing.T) {
 		}
 		time.Sleep(100 * time.Millisecond)
 	}
-	// The worker's address is not printed, so find the python server by its port range.
-	out, _ := exec.Command("sh", "-c", "ss -ltnp | grep python | grep -o '127.0.0.1:[0-9]*' | head -1").Output()
-	appAddr = string(out)
-	if len(appAddr) < 10 {
+	b, err := os.ReadFile(portFile)
+	if err != nil {
 		cmd.Process.Kill()
-		t.Fatalf("the app is not listening: %q", out)
+		t.Fatal(err)
 	}
-	appAddr = appAddr[:len(appAddr)-1]
+	appAddr := "127.0.0.1:" + strings.TrimSpace(string(b))
+	child := func() bool { return exec.Command("pgrep", "-f", "sleep 3071").Run() == nil }
+	if !child() {
+		cmd.Process.Kill()
+		t.Fatal("the app's child is not running")
+	}
 	cmd.Process.Kill()
 	cmd.Wait()
+	app := true
 	for range 50 {
 		c, err := net.Dial("tcp", appAddr)
-		if err != nil {
+		if app = err == nil; app {
+			c.Close()
+		}
+		if !app && !child() {
 			return
 		}
-		c.Close()
 		time.Sleep(100 * time.Millisecond)
 	}
-	t.Errorf("the app at %s still runs after reqtape was killed", appAddr)
+	ps, _ := exec.Command("ps", "-eo", "pid,pgid,ppid,args").Output()
+	t.Errorf("after reqtape was killed: app still listening %v, its child still running %v\n%s", app, child(), ps)
 }

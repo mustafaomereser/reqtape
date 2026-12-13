@@ -38,7 +38,8 @@ func Start(ctx context.Context, addr string, command, env []string, stdout, stde
 		return nil, err
 	}
 	a := &App{exited: make(chan struct{}), kill: attach(cmd)}
-	go func() { cmd.Wait(); close(a.exited) }()
+	// Once it exits, what it started goes too, and so does the watcher.
+	go func() { cmd.Wait(); a.kill(); close(a.exited) }()
 	for i := 0; !ready(addr, i < 40) || !open(addr); i++ {
 		select {
 		case <-a.exited:
@@ -95,6 +96,11 @@ func ready(addr string, strict bool) bool {
 	}
 	return !known || !strict
 }
+
+// Listening reports, on Linux, whether something listens on the port of addr,
+// so that a program that is still starting is not connected to. Some are
+// harmed by that. Unless strict, it also says yes when it cannot tell.
+func Listening(addr string, strict bool) bool { return ready(addr, strict) }
 
 func open(addr string) bool {
 	c, err := net.DialTimeout("tcp", addr, 300*time.Millisecond)

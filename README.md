@@ -102,9 +102,13 @@ For failures that depend on the date, `--freeze-clock` starts the app at the tim
 | Redis | `--redis 127.0.0.1:6379` | `{redis}`, `{redis_port}` | `--redis-listen` |
 | MongoDB | `--mongo 127.0.0.1:27017` | `{mongo}`, `{mongo_port}` | `--mongo-listen` |
 
-The first address is the real server. Write it as `tls://HOST:PORT` to encrypt the connection; `--upstream-ca` adds a CA of your own, and `tls+insecure://` accepts any certificate. The app's own connection to reqtape is local and has to be unencrypted.
+The first address is the real server. Write it as `tls://HOST:PORT` to encrypt the connection; `--upstream-ca` adds a CA of your own, and `tls+insecure://` accepts any certificate. The app may reach reqtape with or without TLS, so drivers set to require it (`sslmode=verify-full`, `rediss://`, `tls=true`) work. reqtape's certificate is valid for `localhost` and `127.0.0.1` and is signed by its own authority, whose file it gives the app in `SSL_CERT_FILE` and `PGSSLROOTCERT`; a driver that reads neither must be pointed at that file.
 
-For MongoDB, use a connection string with `{mongo}` as the only host. Passwords work while recording, but reqtape cannot check them later: give `run` a connection string without user and password, e.g. `--set MONGO_URL=mongodb://{mongo}/`.
+For Redis behind Sentinel, pass `--redis sentinel://HOST:PORT/mymaster`: reqtape asks that Sentinel for the master on each connection, so it follows a failover. An app configured for Sentinel gets one of reqtape's own at `{redis_sentinel}`, which names reqtape's Redis as the master under any name. It speaks RESP2, without a password.
+
+For Redis Cluster, pass one node as `--redis cluster://HOST:PORT` (`cluster+tls://` for TLS). The app sees reqtape as a cluster with a single node, so it keeps sending everything to reqtape, which passes each command to the master that holds its key and follows redirections itself. Commands are then handled one at a time, so pipelines are slower. A transaction stays on the node of its first key, as Redis requires.
+
+For MongoDB, use a connection string with `{mongo}` as the only host. For a replica set, give `--mongo` its members separated by commas, `--mongo db1:27017,db2:27017,db3:27017`: reqtape connects to whichever is the primary when a connection opens, so it follows a failover. Passwords work while recording, but reqtape cannot check them later: give `run` a connection string without user and password, e.g. `--set MONGO_URL=mongodb://{mongo}/`.
 
 ### Read-only
 
@@ -153,6 +157,8 @@ Things to know:
 
 To read HTTPS calls, reqtape creates a certificate authority when it starts. Its key is never written to disk. It is trusted only by apps started with the variables from `reqtape env`. Restart the app whenever you restart the recorder.
 
+Go and .NET on Windows, and Go on macOS, trust only the system's authorities. On such a machine, run `reqtape trust` once. It creates a lasting authority, adds it to your user's trusted ones (the system asks you to confirm) and uses it for every run from then on. Its key is stored next to it in your user's settings folder, readable only by you, so anyone who can read that folder can impersonate sites to your programs. `reqtape trust --remove` takes it out of the system and deletes it.
+
 ### Other services
 
 `--tcp memcached=127.0.0.1:11211` records any service whose clients send a request and wait for the answer, without knowing its protocol. Pass its address to the app with `--set MEMCACHED_PORT={memcached_port}`. The bytes sent during a replay must be the same as in the recording. It cannot work for services whose login or requests contain random values. Logins are stored as they are sent, so prefer the flags above where one exists. Services with an HTTP API, such as Elasticsearch and S3, and gRPC services are covered as outbound calls.
@@ -182,22 +188,22 @@ reqtape record --keep '*-session,XSRF-TOKEN' ...     # Laravel
 
 ## Limitations
 
-- On macOS, killing the recorder with `kill -9` leaves the copies of the app running. Ctrl+C and `kill` stop them. On Linux, `kill -9` ends the copies too, but not processes they started.
+- When reqtape ends, even by `kill -9`, the copies of the app end with everything they started, except processes that left their process group (daemons that detach themselves).
 - Copies of the app do not share memory. In-process caches and WebSocket rooms behave as they do behind a load balancer.
-- An app that calls its own public address during a request needs a free worker for it, and deadlocks when there is none.
-- Headers of outbound requests are not stored.
-- The app must connect to reqtape without encryption, so clients that insist on TLS (`sslmode=require`) are not supported. Some MySQL clients refuse to log in to MySQL 8 that way unless told to fetch the server's key: set `allowPublicKeyRetrieval` (Node.js, Java, C#). Ruby's mysql2 0.5.5 cannot. Npgsql (C#) cannot log in with a SCRAM password when the server is reached with `tls://`.
-- PostgreSQL replication is not supported.
+- When every copy of the app has been busy for 2 seconds, as when the app calls its own public address during a request, reqtape starts another one, up to twice `--workers` (at least 4 more). Copies started this way keep running until reqtape ends.
+- Some MySQL clients refuse to log in to MySQL 8 without TLS unless told to fetch the server's key: let them use TLS, or set `allowPublicKeyRetrieval` (Node.js, Java, C#). A PostgreSQL client that reaches reqtape over TLS cannot log in with a SCRAM password when reqtape reaches the server with `tls://`, because the client then asks for channel binding, which cannot pass through a proxy: set `channel_binding=disable` in the app (Npgsql: `Channel Binding=Disable`).
+- PostgreSQL's replication protocol (`replication=database`), which tools that stream changes use, is not supported. An app that sends its reads to a replica works: point its read and write connections both at `{postgres}` (or `{mysql}`), and the reads go to the server given with `--pg` (or `--db`).
 - PostgreSQL does not say which column a result came from, only its name in the result. `--mask` therefore takes `column`, not `table.column`, and a renamed column (`SELECT password AS p`) is only masked if its new name or its content gives it away. Results of `COPY ... TO STDOUT` cannot be masked, so such requests are only recorded with `--no-mask`. The data of `COPY ... FROM STDIN` is neither stored nor compared.
-- Redis Cluster and Sentinel are not supported, and messages from subscriptions are not recorded. In the results of a Redis transaction, personal data is only masked if its content gives it away.
-- MongoDB: only one server is used, with neither failover nor reads from secondaries. Change streams are not supported.
+- Messages that reach a Redis subscription while its request lasts are recorded, and a replay delivers them right after the subscription is confirmed, so their timing is lost. Subscriptions through Redis Cluster are refused. In the results of a Redis transaction, personal data is only masked if its content gives it away.
+- MongoDB: reqtape presents itself as a single server, so reads meant for secondaries go to the primary. Change streams are recorded like any other command; a replay hands over the recorded changes at once.
 - Local files, such as PHP session files, the clock and random values are not recorded.
-- Outbound calls are only captured if the HTTP client honors proxy variables. PHP streams (`file_get_contents`) do not. Guzzle, and so Laravel's `Http`, ignores them for `http://` URLs unless PHP runs on the command line, so a replay calls such a service for real. For `https://`, reqtape passes them to Guzzle under `php -S`, except with a router script on PHP 8.3 and older (`php artisan serve` uses one); start such apps with `php -S {app} -t public` instead. For Java, reqtape sets `JAVA_TOOL_OPTIONS`, which covers `java.net.http` and `HttpURLConnection`. Node.js needs a version that supports `NODE_USE_ENV_PROXY`. Go and .NET on Windows do not trust the generated certificate, and Go never proxies calls to localhost.
-- **Anything else the app sends during a replay is real.** That includes SMTP, raw sockets and the uncaptured clients above. For PHP, `mail()` and URL streams are disabled.
-- `LOAD DATA LOCAL` and WebSockets are not supported.
-- gRPC calls are recorded when they use TLS and send a single message, which covers unary calls and those whose answer is a stream. Calls that stream from the client, and gRPC without TLS, are not. Masking cannot see field names in gRPC messages, so it only finds values that look like secrets or that were recognized elsewhere in the recording, and it does not store compressed messages.
+- Outbound calls are only captured if the HTTP client honors proxy variables. PHP's URL streams, such as `file_get_contents()`, are captured unless the call passes a stream context of its own. Guzzle, and so Laravel's `Http`, ignores them for `http://` URLs unless PHP runs on the command line, so a replay calls such a service for real. For `https://`, reqtape passes them to Guzzle under `php -S`, except with a router script on PHP 8.3 and older (`php artisan serve` uses one); start such apps with `php -S {app} -t public` instead. For Java, reqtape sets `JAVA_TOOL_OPTIONS`, which covers `java.net.http` and `HttpURLConnection`. Node.js needs a version that supports `NODE_USE_ENV_PROXY`. Go and .NET on Windows, and Go on macOS, ignore `SSL_CERT_FILE`; run `reqtape trust` once on such a machine (see below). Go never proxies calls to localhost.
+- **Anything else the app sends during a replay is real.** That includes SMTP, raw sockets and the uncaptured clients above. For PHP, `mail()` is disabled.
+- With `LOAD DATA LOCAL`, the file is sent to the server while recording but not stored, and a replay reads it and drops it, so a change in its content goes unnoticed. The query is matched as for any other, so a file name that changes on every run, such as a random temporary one, does not match.
+- WebSockets work, but are not recorded. An incoming one goes to a copy of the app that may be handling a request at the same time, so what it does in a database can end up in that request's recording. Outbound ones are passed on while recording, and reported as not recorded in a replay.
+- gRPC calls are recorded with or without TLS, including those that stream both ways. In a replay, a call whose app stops to wait for an answer is matched by the messages it sent until then, and gets every recorded answer at once. Masking cannot see field names in gRPC messages, so it only finds values that look like secrets or that were recognized elsewhere in the recording, and it does not store compressed messages.
 - A long-running worker that handles many jobs, such as `queue:work` without `--once`, is recorded as one command when it ends, if it fails.
-- Only responses with a 5xx status are recorded. PHP answers a fatal error with 200 while `display_errors` is on, as it often is in development.
+- Only responses with a 5xx status are recorded, unless `--fail-on TEXT` names a text that marks a failure whatever the status. PHP answers a fatal error that comes after the page has begun with 200 while `display_errors` is on, as it often is in development: `--fail-on "Fatal error"` records those, and a replay is judged by the same text.
 
 ## Tests
 

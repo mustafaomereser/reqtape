@@ -75,6 +75,13 @@ switch (parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH)) {
         echo upper($mode === 'fixed' && $value === false ? 'default' : ($value === false ? null : $value));
         break;
     case '/pay':
+        if (getenv('PHP_STREAMS')) { // file_get_contents() instead of curl
+            $answer = file_get_contents(getenv('API_URL') . '/charge');
+            if ($answer === false) throw new RuntimeException('no answer');
+            $charge = json_decode($answer, true)['charge'];
+            echo upper($mode === 'fixed' ? $charge['id'] ?? 'declined' : $charge['id']);
+            break;
+        }
         $c = curl_init(getenv('API_URL') . '/charge');
         curl_setopt_array($c, [CURLOPT_RETURNTRANSFER => true, CURLOPT_POSTFIELDS => '{"amount":5}', CURLOPT_HTTPHEADER => ['Content-Type: application/json']]);
         $answer = curl_exec($c);

@@ -3,6 +3,7 @@ package proc
 import (
 	"log"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 )
@@ -19,16 +20,29 @@ type Worker struct {
 
 // Pool spreads requests over workers.
 type Pool struct {
+	// Extra, if set, makes another worker when a request has waited for one too
+	// long, as when the app calls itself during a request. There are at most Max.
+	Extra func() (*Worker, error)
+	Max   int
+
 	free chan *Worker
 
 	mu      sync.Mutex
 	workers []*Worker
 	closed  bool
+	next    int // for upgraded connections
+	growing bool
+}
+
+// IsUpgrade reports a request for a WebSocket or another protocol that keeps the
+// connection open for as long as the client likes.
+func IsUpgrade(r *http.Request) bool {
+	return r.Header.Get("Upgrade") != "" && strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
 }
 
 // NewPool starts all workers at once and fails if any of them does not start.
 func NewPool(workers []*Worker) (*Pool, error) {
-	p := &Pool{free: make(chan *Worker, len(workers)), workers: workers}
+	p := &Pool{free: make(chan *Worker, 1024), workers: workers}
 	errs := make(chan error, len(workers))
 	for _, w := range workers {
 		go func() { errs <- p.start(w) }()
@@ -63,14 +77,64 @@ func (p *Pool) start(w *Worker) error {
 }
 
 func (p *Pool) ServeHTTP(rw http.ResponseWriter, r *http.Request) {
+	if IsUpgrade(r) {
+		// Such a connection would keep a worker busy for good. It goes to a worker
+		// that may be handling a request at the same time, and is not recorded.
+		p.mu.Lock()
+		w := p.workers[p.next%len(p.workers)]
+		p.next++
+		p.mu.Unlock()
+		w.Handler.ServeHTTP(rw, r)
+		return
+	}
 	var w *Worker
 	select {
 	case w = <-p.free:
-	case <-r.Context().Done():
-		return
+	default:
+		wait := time.NewTimer(2 * time.Second)
+		defer wait.Stop()
+		for w == nil {
+			select {
+			case w = <-p.free:
+			case <-wait.C:
+				p.grow()
+			case <-r.Context().Done():
+				return
+			}
+		}
 	}
 	defer p.release(w)
 	w.Handler.ServeHTTP(rw, r)
+}
+
+// grow starts another worker, unless there are enough or one is starting.
+func (p *Pool) grow() {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.Extra == nil || p.growing || p.closed || len(p.workers) >= p.Max {
+		return
+	}
+	p.growing = true
+	go func() {
+		defer func() {
+			p.mu.Lock()
+			p.growing = false
+			p.mu.Unlock()
+		}()
+		w, err := p.Extra()
+		if err != nil {
+			log.Printf("cannot add a copy of the app: %v", err)
+			return
+		}
+		p.mu.Lock()
+		p.workers = append(p.workers, w)
+		n := len(p.workers)
+		p.mu.Unlock()
+		log.Printf("all copies of the app were busy for 2 seconds, starting another one (%d now)", n)
+		if err := p.start(w); err != nil {
+			log.Printf("cannot add a copy of the app: %v", err)
+		}
+	}()
 }
 
 // release returns a worker to the pool, restarting its app first if it died.

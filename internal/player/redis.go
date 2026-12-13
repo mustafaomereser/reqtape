@@ -2,6 +2,7 @@ package player
 
 import (
 	"bufio"
+	"bytes"
 	"crypto/sha1"
 	"fmt"
 	"net"
@@ -21,17 +22,20 @@ func (p *Player) ServeRedis(l net.Listener) error {
 		}
 		go func() {
 			defer conn.Close()
-			c := &redisConn{p: p}
+			c := &redisConn{p: p, self: conn.LocalAddr().String(), answered: map[string]int{}}
 			c.serve(conn)
 		}()
 	}
 }
 
 type redisConn struct {
-	p       *Player
-	multi   bool     // between MULTI and EXEC
-	assumed []string // replies to unrecorded writes since MULTI
-	known   bool     // a recorded command was queued since MULTI
+	p    *Player
+	self string // the address the client reached, for Redis Cluster
+	// answered counts unsubscriptions that recorded replies already confirmed.
+	answered map[string]int
+	multi    bool     // between MULTI and EXEC
+	assumed  []string // replies to unrecorded writes since MULTI
+	known    bool     // a recorded command was queued since MULTI
 }
 
 func (c *redisConn) serve(conn net.Conn) error {
@@ -63,12 +67,34 @@ func (c *redisConn) answer(args [][]byte) []byte {
 	case "QUIT", "AUTH": // any password will do
 		return []byte("+OK\r\n")
 	case "SUBSCRIBE", "PSUBSCRIBE", "SSUBSCRIBE", "UNSUBSCRIBE", "PUNSUBSCRIBE", "SUNSUBSCRIBE":
+		if strings.Contains(name, "UNSUB") && c.answered[name] > 0 {
+			c.answered[name]-- // the recorded replies already confirmed it
+			return nil
+		}
+		if e := c.p.matcher.Find(cmd); e != nil && !strings.Contains(name, "UNSUB") {
+			// Every reply that came after this in the recording: confirmations,
+			// and the messages that were published.
+			for _, reply := range e.Response {
+				if kind := resp.Confirms(reply); strings.Contains(kind, "UNSUB") {
+					c.answered[kind]++
+				}
+			}
+			return bytes.Join(e.Response, nil)
+		}
 		var out []byte // confirmed, but nothing will ever be published
 		kind := strings.ToLower(name)
 		for i, channel := range args[1:] {
 			out = fmt.Appendf(out, "*3\r\n$%d\r\n%s\r\n$%d\r\n%s\r\n:%d\r\n", len(kind), kind, len(channel), channel, i+1)
 		}
 		return out
+	}
+	if name == "CLUSTER" || name == "ASKING" {
+		// Recorded only when the server was not a cluster; otherwise reqtape
+		// presents itself as one, as while recording.
+		if e := c.p.matcher.Find(cmd); e != nil {
+			return e.Response[0]
+		}
+		return resp.ClusterReply(args, c.self)
 	}
 	if resp.Setup(name) {
 		if e := c.p.matcher.Find(cmd); e != nil {

@@ -2,6 +2,7 @@
 package tape
 
 import (
+	"bytes"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -30,7 +31,9 @@ type Tape struct {
 	Expect int `json:"expect,omitempty"`
 	// Command is set for a recorded command line, with its placeholders. Its
 	// request is then "EXEC" and the command, and its status is the exit code.
-	Command  []string `json:"command,omitempty"`
+	Command []string `json:"command,omitempty"`
+	// FailText, when set, made a response count as a failure despite its status.
+	FailText string   `json:"fail_text,omitempty"`
 	Request  Request  `json:"request"`
 	Response Response `json:"response"`
 	Events   []*Event `json:"events"`
@@ -53,6 +56,12 @@ func (t *Tape) IsCommand() bool { return len(t.Command) > 0 }
 
 // Failed reports whether status means failure for this kind of recording: an
 // exit code other than 0, or a server error.
+// FailedAt reports whether a response is a failure: by its status, or because
+// it contains the text that made the recorded one count as one.
+func (t *Tape) FailedAt(status int, body []byte) bool {
+	return t.Failed(status) || t.FailText != "" && bytes.Contains(body, []byte(t.FailText))
+}
+
 func (t *Tape) Failed(status int) bool {
 	if t.IsCommand() {
 		return status != 0
@@ -87,17 +96,18 @@ func (t *Tape) Since(start time.Time) Timing {
 	return Timing{Start: start.Sub(t.Time).Microseconds(), Took: time.Since(start).Microseconds()}
 }
 
-// Call is an outbound HTTP request and its response. Request headers are left
-// out on purpose: matching does not need them and they usually carry API keys.
+// Call is an outbound HTTP request and its response. Request headers are kept for
+// people to read; matching ignores them.
 type Call struct {
-	Method      string      `json:"method"`
-	URL         string      `json:"url"`
-	RequestBody []byte      `json:"request_body,omitempty"`
-	Status      int         `json:"status,omitempty"`
-	Header      http.Header `json:"header,omitempty"`
-	Body        []byte      `json:"body,omitempty"`
-	Trailer     http.Header `json:"trailer,omitempty"` // gRPC sends its status here
-	Error       string      `json:"error,omitempty"`   // connection failed or was cut short
+	Method        string      `json:"method"`
+	URL           string      `json:"url"`
+	RequestHeader http.Header `json:"request_header,omitempty"`
+	RequestBody   []byte      `json:"request_body,omitempty"`
+	Status        int         `json:"status,omitempty"`
+	Header        http.Header `json:"header,omitempty"`
+	Body          []byte      `json:"body,omitempty"`
+	Trailer       http.Header `json:"trailer,omitempty"` // gRPC sends its status here
+	Error         string      `json:"error,omitempty"`   // connection failed or was cut short
 	Timing
 }
 

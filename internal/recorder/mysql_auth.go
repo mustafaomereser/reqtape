@@ -9,6 +9,7 @@ import (
 	"encoding/binary"
 	"encoding/pem"
 	"errors"
+	"github.com/mustafaomereser/reqtape/internal/localtls"
 	"net"
 	"sync"
 
@@ -59,12 +60,27 @@ func (r *Recorder) relayAuth(client, server *mysqlSide) (bool, error) {
 	r.version = version
 	r.mu.Unlock()
 	nonce := wire.Nonce(greeting)
+	if r.LocalTLS != nil {
+		greeting = wire.OfferTLS(greeting)
+	}
 	if err := client.write(greeting); err != nil {
 		return false, err
 	}
 	hello, err := client.read()
 	if err != nil {
 		return false, nil // port checks connect and leave
+	}
+	clientTLS := r.LocalTLS != nil && wire.AsksTLS(hello)
+	if clientTLS {
+		seq := client.seq
+		secured, err := localtls.Server(client.conn, client.r, r.LocalTLS)
+		if err != nil {
+			return false, err
+		}
+		client.conn, client.r, client.seq = secured, bufio.NewReader(secured), seq
+		if hello, err = client.read(); err != nil {
+			return false, err
+		}
 	}
 	if err := wire.RestrictClient(hello); err != nil {
 		return false, err
@@ -94,7 +110,22 @@ func (r *Recorder) relayAuth(client, server *mysqlSide) (bool, error) {
 		if len(b) == 0 {
 			return false, errors.New("empty authentication packet")
 		}
-		if r.DB.tls != nil && len(b) == 2 && b[0] == 1 && b[1] == 4 {
+		if r.DB.tls == nil && clientTLS && len(b) == 2 && b[0] == 1 && b[1] == 4 {
+			// The client will send its password as it is, trusting TLS. The server
+			// has no TLS and wants it encrypted with its key.
+			if err := client.write(b); err != nil {
+				return false, err
+			}
+			password, err := client.read()
+			if err != nil {
+				return false, err
+			}
+			if err := sendPassword(server, password, nonce); err != nil {
+				return false, err
+			}
+			continue
+		}
+		if r.DB.tls != nil && !clientTLS && len(b) == 2 && b[0] == 1 && b[1] == 4 {
 			// The server wants the password as it is, trusting TLS. The client has an
 			// unencrypted connection and expects to encrypt the password with a key.
 			password, err := askPassword(client, b, nonce)
@@ -166,6 +197,39 @@ func askPassword(client *mysqlSide, request, nonce []byte) ([]byte, error) {
 		password[i] ^= nonce[i%len(nonce)]
 	}
 	return password, nil
+}
+
+// sendPassword plays the client's part of caching_sha2_password on a connection
+// without TLS: it asks for the server's key and sends the password encrypted.
+func sendPassword(server *mysqlSide, password, nonce []byte) error {
+	if err := server.write([]byte{2}); err != nil {
+		return err
+	}
+	answer, err := server.read()
+	if err != nil {
+		return err
+	}
+	block, _ := pem.Decode(answer[min(1, len(answer)):])
+	if len(answer) == 0 || answer[0] != 1 || block == nil || len(nonce) == 0 {
+		return errors.New("the MySQL server did not send its public key")
+	}
+	parsed, err := x509.ParsePKIXPublicKey(block.Bytes)
+	key, ok := parsed.(*rsa.PublicKey)
+	if err != nil || !ok {
+		return errors.New("cannot read the MySQL server's public key")
+	}
+	if len(password) == 0 || password[len(password)-1] != 0 {
+		password = append(password, 0)
+	}
+	mixed := make([]byte, len(password))
+	for i := range password {
+		mixed[i] = password[i] ^ nonce[i%len(nonce)]
+	}
+	encrypted, err := rsa.EncryptOAEP(sha1.New(), rand.Reader, key, mixed, nil)
+	if err != nil {
+		return err
+	}
+	return server.write(encrypted)
 }
 
 // mysqlReadOnly makes the server itself refuse writes on this connection.

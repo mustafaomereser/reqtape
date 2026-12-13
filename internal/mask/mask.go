@@ -100,6 +100,7 @@ func (m *masker) calls(list []*tape.Call, visit visitor) ([]*tape.Call, error) {
 		if err != nil && c.Error == "" {
 			return nil, fmt.Errorf("outbound response: %w", err)
 		}
+		n.RequestHeader = m.headers(c.RequestHeader, visit)
 		n.Header = m.headers(c.Header, visit)
 		n.Trailer = m.headers(c.Trailer, visit)
 		if isGRPC(c.Header.Get("Content-Type")) {
