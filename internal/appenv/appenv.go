@@ -1,5 +1,5 @@
 // Package appenv builds the environment that makes common runtimes send their
-// outbound HTTP traffic through replay and trust its certificates.
+// outbound HTTP traffic through reqtape and trust its certificates.
 package appenv
 
 import (
@@ -35,9 +35,9 @@ func Write(dir string, ca []byte, replaying bool) error {
 	path := "\"" + filepath.ToSlash(caFile(dir)) + "\"\n"
 	ini := "openssl.cafile=" + path + "curl.cainfo=" + path
 	if replaying {
-		ini += "allow_url_fopen=Off\nSMTP=127.0.0.1\nsmtp_port=1\nsendmail_path=\"replay-mail-disabled\"\n"
+		ini += "allow_url_fopen=Off\nSMTP=127.0.0.1\nsmtp_port=1\nsendmail_path=\"reqtape-mail-disabled\"\n"
 	}
-	return os.WriteFile(filepath.Join(phpDir(dir), "replay.ini"), []byte(ini), 0o644)
+	return os.WriteFile(filepath.Join(phpDir(dir), "reqtape.ini"), []byte(ini), 0o644)
 }
 
 // Vars returns the KEY=VALUE pairs an app has to be started with.

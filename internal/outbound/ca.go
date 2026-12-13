@@ -22,16 +22,18 @@ type CA struct {
 	cert *x509.Certificate
 	key  *ecdsa.PrivateKey
 
+	at     time.Time
 	mu     sync.Mutex
 	leaves map[string]*tls.Certificate
 }
 
-func NewCA() (*CA, error) {
+// NewCA creates an authority whose certificates are valid at the given time.
+func NewCA(at time.Time) (*CA, error) {
 	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
 	}
-	tmpl := template("replay local CA")
+	tmpl := template("reqtape local CA", at)
 	tmpl.IsCA, tmpl.BasicConstraintsValid, tmpl.MaxPathLenZero = true, true, true
 	tmpl.KeyUsage = x509.KeyUsageCertSign | x509.KeyUsageCRLSign
 	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
@@ -46,17 +48,18 @@ func NewCA() (*CA, error) {
 		PEM:    pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}),
 		cert:   cert,
 		key:    key,
+		at:     at,
 		leaves: map[string]*tls.Certificate{},
 	}, nil
 }
 
-func template(name string) *x509.Certificate {
+func template(name string, at time.Time) *x509.Certificate {
 	serial, _ := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 120))
 	return &x509.Certificate{
 		SerialNumber: serial,
 		Subject:      pkix.Name{CommonName: name},
-		NotBefore:    time.Now().Add(-time.Hour),
-		NotAfter:     time.Now().Add(365 * 24 * time.Hour),
+		NotBefore:    at.Add(-time.Hour),
+		NotAfter:     at.Add(365 * 24 * time.Hour),
 	}
 }
 
@@ -66,7 +69,7 @@ func (ca *CA) leaf(host string) (*tls.Certificate, error) {
 	if c := ca.leaves[host]; c != nil {
 		return c, nil
 	}
-	tmpl := template(host)
+	tmpl := template(host, ca.at)
 	tmpl.KeyUsage = x509.KeyUsageDigitalSignature
 	tmpl.ExtKeyUsage = []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}
 	if ip := net.ParseIP(host); ip != nil {

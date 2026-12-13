@@ -38,7 +38,7 @@ type jobLimits struct {
 func prepare(*exec.Cmd) {}
 
 // attach puts the app in a job that dies with its last handle, so the app never
-// outlives replay, even when replay itself is killed.
+// outlives reqtape, even when reqtape itself is killed.
 func attach(cmd *exec.Cmd) (kill func()) {
 	job, err := newJob(uint32(cmd.Process.Pid))
 	if err != nil {

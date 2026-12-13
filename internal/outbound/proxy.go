@@ -28,7 +28,7 @@ func newServer(h http.Handler) *http.Server {
 func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodConnect {
 		if !r.URL.IsAbs() {
-			http.Error(w, "replay: this is an HTTP proxy", http.StatusBadRequest)
+			http.Error(w, "reqtape: this is an HTTP proxy", http.StatusBadRequest)
 			return
 		}
 		StripHopHeaders(r.Header)
@@ -38,7 +38,7 @@ func (p *Proxy) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	host, _, err := net.SplitHostPort(r.Host)
 	if err != nil {
-		http.Error(w, "replay: bad CONNECT target", http.StatusBadRequest)
+		http.Error(w, "reqtape: bad CONNECT target", http.StatusBadRequest)
 		return
 	}
 	authority := strings.TrimSuffix(r.Host, ":443")

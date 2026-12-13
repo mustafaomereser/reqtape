@@ -8,8 +8,8 @@ import (
 	"strings"
 	"testing"
 
-	"replay/internal/tape"
-	"replay/internal/wire"
+	"github.com/mustafaomereser/reqtape/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/wire"
 )
 
 func TestSensitive(t *testing.T) {

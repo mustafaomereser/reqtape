@@ -1,4 +1,4 @@
-// Package mongowire reads and writes the parts of the MongoDB protocol that replay
+// Package mongowire reads and writes the parts of the MongoDB protocol that reqtape
 // needs.
 package mongowire
 

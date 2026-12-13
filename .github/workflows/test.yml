@@ -7,17 +7,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version-file: go.mod }
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version-file: go.mod, cache: false }
+      - uses: actions/setup-node@v5
         with: { node-version: 24 }
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with: { python-version: "3.13" }
       - name: Install databases and sample app dependencies
         run: |
           sudo apt-get update -q
-          sudo apt-get install -yq mariadb-server postgresql redis-server php-cli php-mysql php-pgsql php-redis php-mongodb php-curl ruby ruby-mysql2 ruby-pg
+          sudo apt-get install -yq mariadb-server postgresql redis-server php-cli php-mysql php-pgsql php-redis php-mongodb php-curl ruby ruby-mysql2 ruby-pg faketime
           sudo systemctl stop mariadb || true
           # Ubuntu confines the packaged server to its own data directory.
           sudo aa-remove-unknown || true
@@ -49,12 +49,13 @@ jobs:
       - run: go vet ./...
       - run: go test -race -timeout 12m -v ./...
         env:
-          REPLAY_MYSQL_BIN: ${{ runner.temp }}/mysql
-          REPLAY_POSTGRES_BIN: ${{ runner.temp }}/postgres
-          REPLAY_REDIS_SERVER: /usr/bin/redis-server
-          REPLAY_MYSQL8: 127.0.0.1:3308
-          REPLAY_MONGO: 127.0.0.1:27017
-          REPLAY_MONGO_LOGIN: 127.0.0.1:27019
+          REQTAPE_MYSQL_BIN: ${{ runner.temp }}/mysql
+          REQTAPE_POSTGRES_BIN: ${{ runner.temp }}/postgres
+          REQTAPE_REDIS_SERVER: /usr/bin/redis-server
+          REQTAPE_FAKETIME: "1"
+          REQTAPE_MYSQL8: 127.0.0.1:3308
+          REQTAPE_MONGO: 127.0.0.1:27017
+          REQTAPE_MONGO_LOGIN: 127.0.0.1:27019
   # Without databases. Only on main, because these machines cost more.
   other-systems:
     if: github.ref == 'refs/heads/main'
@@ -64,8 +65,8 @@ jobs:
     runs-on: ${{ matrix.os }}
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version-file: go.mod }
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version-file: go.mod, cache: false }
       - run: go vet ./...
       - run: go test ./...

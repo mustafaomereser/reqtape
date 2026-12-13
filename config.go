@@ -11,14 +11,14 @@ import (
 	"strings"
 )
 
-const configFile = "replay.json"
+const configFile = "reqtape.json"
 
-// configKeys are the flags that replay.json may set. Each command uses those it has.
-var configKeys = strings.Fields(`all allow-writes app db db-listen dir keep listen mask max-recordings mongo
+// configKeys are the flags that reqtape.json may set. Each command uses those it has.
+var configKeys = strings.Fields(`all allow-writes app db db-listen dir freeze-clock keep listen mask max-recordings mongo
 	mongo-listen no-mask notify out-listen per-failure pg pg-listen read-only redis redis-listen set tcp tests
 	timeout ui-listen upstream-ca workers`)
 
-// parse reads the flags and fills in those that are missing from replay.json. It
+// parse reads the flags and fills in those that are missing from reqtape.json. It
 // returns the command from there.
 func parse(fs *flag.FlagSet, args []string) (command []string, err error) {
 	fs.Parse(args)

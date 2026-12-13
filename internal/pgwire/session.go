@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"replay/internal/quote"
+	"github.com/mustafaomereser/reqtape/internal/quote"
 )
 
 // Stmt is a prepared statement.

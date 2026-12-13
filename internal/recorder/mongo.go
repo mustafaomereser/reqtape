@@ -9,8 +9,8 @@ import (
 	"strconv"
 	"sync"
 
-	"replay/internal/mongowire"
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/mongowire"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 // ServeMongo runs the MongoDB proxy.

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"time"
 
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 //go:embed page.html

@@ -1,5 +1,5 @@
 // Package edge captures failing requests with a Cloudflare Worker in front of the
-// site, for hosting where replay itself cannot run.
+// site, for hosting where reqtape itself cannot run.
 package edge
 
 import (
@@ -22,7 +22,7 @@ import (
 	"strings"
 	"time"
 
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 //go:embed worker.js
@@ -41,7 +41,7 @@ func configFile(dir string) string { return filepath.Join(dir, "cloudflare.json"
 func LoadConfig(dir string) (*Config, error) {
 	b, err := os.ReadFile(configFile(dir))
 	if errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("%s does not exist; run \"replay cloudflare init\" first", configFile(dir))
+		return nil, fmt.Errorf("%s does not exist; run \"reqtape cloudflare init\" first", configFile(dir))
 	}
 	if err != nil {
 		return nil, err
@@ -110,7 +110,7 @@ func Init(dir, out, site string, routes []string, days int) error {
 
 	hash := sha256.Sum256([]byte(c.Token))
 	project, err := json.MarshalIndent(map[string]any{
-		"name":               "replay-" + strings.Trim(notName.ReplaceAllString(strings.ToLower(u.Host), "-"), "-"),
+		"name":               "reqtape-" + strings.Trim(notName.ReplaceAllString(strings.ToLower(u.Host), "-"), "-"),
 		"main":               "worker.js",
 		"compatibility_date": "2025-10-01",
 		"workers_dev":        false,
@@ -150,7 +150,7 @@ func Fetch(ctx context.Context, dir string) (int, error) {
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}
 	get := func(path string) ([]byte, error) {
-		req, err := http.NewRequestWithContext(ctx, "GET", c.URL+"/__replay/captures"+path, nil)
+		req, err := http.NewRequestWithContext(ctx, "GET", c.URL+"/__reqtape/captures"+path, nil)
 		if err != nil {
 			return nil, err
 		}

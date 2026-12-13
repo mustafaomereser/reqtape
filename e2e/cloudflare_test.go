@@ -19,12 +19,12 @@ func TestCloudflare(t *testing.T) {
 	if _, err := os.Stat("cloudflare/node_modules/miniflare"); err != nil {
 		t.Skip("miniflare is not installed")
 	}
-	replay, tmp, db, stopDB := setup(t)
+	reqtape, tmp, db, stopDB := setup(t)
 	site, front, tapes, project := freeAddr(t), freeAddr(t), filepath.Join(tmp, "tapes"), filepath.Join(tmp, "worker")
 	stopSite := start(t, site, []string{"DB_PORT=" + port(db)}, "php", "-S", site, "app/php.php")
 	run := func(want string, env []string, args ...string) string {
 		t.Helper()
-		cmd := exec.Command(replay, args...)
+		cmd := exec.Command(reqtape, args...)
 		cmd.Env = append(os.Environ(), env...)
 		out, _ := cmd.CombinedOutput()
 		t.Logf("%s\n%s", args[0], out)
@@ -67,7 +67,7 @@ func TestCloudflare(t *testing.T) {
 		t.Errorf("large request: %v %v", res, err)
 	}
 
-	res, err := http.Get("http://" + front + "/__replay/captures")
+	res, err := http.Get("http://" + front + "/__reqtape/captures")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,7 +103,7 @@ func TestCloudflare(t *testing.T) {
 	reproduce("\nREPRODUCED", ids["POST /signup"], "--allow-writes")
 	out := reproduce("\nREPRODUCED", ids["GET /order"])
 	stopDB()
-	m := regexp.MustCompile(`replay run (\w+)`).FindStringSubmatch(out)
+	m := regexp.MustCompile(`reqtape run (\w+)`).FindStringSubmatch(out)
 	if m == nil {
 		t.Fatal("no recording")
 	}

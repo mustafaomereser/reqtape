@@ -7,9 +7,9 @@ import (
 	"net"
 	"strings"
 
-	"replay/internal/resp"
-	"replay/internal/tape"
-	"replay/internal/wire"
+	"github.com/mustafaomereser/reqtape/internal/resp"
+	"github.com/mustafaomereser/reqtape/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/wire"
 )
 
 // ServeRedis is a Redis server that answers from the recording.
@@ -103,7 +103,7 @@ func (c *redisConn) answer(args [][]byte) []byte {
 		c.known = c.known || c.multi && name != "MULTI"
 		return e.Response[0]
 	case kind == tape.Missing:
-		return fmt.Appendf(nil, "-ERR replay: command was not recorded: %.200s\r\n", cmd.Query)
+		return fmt.Appendf(nil, "-ERR reqtape: command was not recorded: %.200s\r\n", cmd.Query)
 	case kind == tape.Assumed:
 		reply := resp.Assumed(name)
 		if c.multi {
@@ -118,7 +118,7 @@ func (c *redisConn) answer(args [][]byte) []byte {
 		}
 		return out
 	case name == "EXEC":
-		return []byte("-ERR replay: the transaction is not the recorded one\r\n")
+		return []byte("-ERR reqtape: the transaction is not the recorded one\r\n")
 	}
 	return []byte("+OK\r\n")
 }

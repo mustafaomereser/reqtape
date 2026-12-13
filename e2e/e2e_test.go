@@ -1,5 +1,5 @@
 // Package e2e records and replays real apps against a real MariaDB server.
-// Those tests are skipped unless REPLAY_MYSQL_BIN names the directory of mysqld.
+// Those tests are skipped unless REQTAPE_MYSQL_BIN names the directory of mysqld.
 package e2e
 
 import (
@@ -22,8 +22,8 @@ import (
 	"testing"
 	"time"
 
-	"replay/internal/proc"
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/proc"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 func freeAddr(t *testing.T) string {
@@ -52,7 +52,7 @@ func start(t *testing.T, addr string, env []string, name string, args ...string)
 	stop = func() {
 		if !stopped {
 			stopped = true
-			// Windows has no SIGTERM; killing replay there also ends its apps.
+			// Windows has no SIGTERM; killing reqtape there also ends its apps.
 			if cmd.Process.Signal(syscall.SIGTERM) != nil {
 				cmd.Process.Kill()
 			}
@@ -81,26 +81,26 @@ func start(t *testing.T, addr string, env []string, name string, args ...string)
 
 func buildReplay(t *testing.T, tmp string) string {
 	t.Helper()
-	replay := filepath.Join(tmp, "replay.exe")
-	if out, err := exec.Command("go", "build", "-o", replay, "..").CombinedOutput(); err != nil {
+	reqtape := filepath.Join(tmp, "reqtape.exe")
+	if out, err := exec.Command("go", "build", "-o", reqtape, "..").CombinedOutput(); err != nil {
 		t.Fatalf("%v\n%s", err, out)
 	}
-	return replay
+	return reqtape
 }
 
-// setup builds replay and starts a throwaway MariaDB with sample data.
-func setup(t *testing.T) (replay, tmp, db string, stopDB func()) {
+// setup builds reqtape and starts a throwaway MariaDB with sample data.
+func setup(t *testing.T) (reqtape, tmp, db string, stopDB func()) {
 	t.Helper()
-	bin := os.Getenv("REPLAY_MYSQL_BIN")
+	bin := os.Getenv("REQTAPE_MYSQL_BIN")
 	if bin == "" {
-		t.Skip("REPLAY_MYSQL_BIN is not set")
+		t.Skip("REQTAPE_MYSQL_BIN is not set")
 	}
 	exe := ""
 	if runtime.GOOS == "windows" {
 		exe = ".exe"
 	}
 	tmp = t.TempDir()
-	replay = buildReplay(t, tmp)
+	reqtape = buildReplay(t, tmp)
 	data := filepath.Join(tmp, "data")
 	install := []string{"--datadir=" + data}
 	if runtime.GOOS != "windows" {
@@ -133,25 +133,25 @@ func setup(t *testing.T) (replay, tmp, db string, stopDB func()) {
 
 // session is one app with its own recorder.
 type session struct {
-	replay, tapes, app, db, out, front string
-	command                            []string
-	stopRec, stopApp                   func()
+	reqtape, tapes, app, db, out, front string
+	command                             []string
+	stopRec, stopApp                    func()
 }
 
 func (s *session) env(extra ...string) []string {
 	return append([]string{"DB_PORT=" + port(s.db), "APP_PORT=" + port(s.app)}, extra...)
 }
 
-func record(t *testing.T, replay, tapes, db string, command, recEnv, appEnv []string, flags ...string) *session {
+func record(t *testing.T, reqtape, tapes, db string, command, recEnv, appEnv []string, flags ...string) *session {
 	t.Helper()
-	s := &session{replay: replay, tapes: tapes, app: freeAddr(t), db: freeAddr(t), out: freeAddr(t), front: freeAddr(t)}
+	s := &session{reqtape: reqtape, tapes: tapes, app: freeAddr(t), db: freeAddr(t), out: freeAddr(t), front: freeAddr(t)}
 	for _, c := range command {
 		s.command = append(s.command, strings.ReplaceAll(c, "{app}", s.app))
 	}
 	args := append([]string{"record", "--dir", tapes, "--listen", s.front, "--app", s.app,
 		"--db-listen", s.db, "--db", db, "--out-listen", s.out}, flags...)
-	s.stopRec = start(t, s.front, recEnv, replay, args...)
-	vars, err := exec.Command(replay, "env", "--dir", tapes, "--out-listen", s.out).Output()
+	s.stopRec = start(t, s.front, recEnv, reqtape, args...)
+	vars, err := exec.Command(reqtape, "env", "--dir", tapes, "--out-listen", s.out).Output()
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -188,7 +188,7 @@ func (s *session) newest(t *testing.T, n int) string {
 func (s *session) run(t *testing.T, id string, code int, env []string, want ...string) {
 	t.Helper()
 	args := append([]string{"run", "--dir", s.tapes, "--app", s.app, "--db-listen", s.db, "--out-listen", s.out, id, "--"}, s.command...)
-	cmd := exec.Command(s.replay, args...)
+	cmd := exec.Command(s.reqtape, args...)
 	cmd.Env = append(os.Environ(), s.env(env...)...)
 	out, _ := cmd.CombinedOutput()
 	t.Logf("\n%s", out)
@@ -205,8 +205,8 @@ func (s *session) run(t *testing.T, id string, code int, env []string, want ...s
 var php = []string{"php", "-d", "memory_limit=512M", "-S", "{app}", "app/php.php"}
 
 func TestDatabase(t *testing.T) {
-	replay, tmp, db, stopDB := setup(t)
-	s := record(t, replay, filepath.Join(tmp, "tapes"), db, php, nil, nil, "--all")
+	reqtape, tmp, db, stopDB := setup(t)
+	s := record(t, reqtape, filepath.Join(tmp, "tapes"), db, php, nil, nil, "--all")
 
 	ids := map[string]string{}
 	s.get(t, "/order?id=1", 200)
@@ -271,7 +271,7 @@ func languages(t *testing.T, tmp string) map[string][]string {
 	} else {
 		t.Log("node skipped: mysql2 is not installed")
 	}
-	python := os.Getenv("REPLAY_PYTHON")
+	python := os.Getenv("REQTAPE_PYTHON")
 	if python == "" {
 		python = "python"
 	}
@@ -304,10 +304,10 @@ func fullApp(name string) bool { return name != "java" && name != "csharp" && na
 
 // The failing request comes after the one in which its statement was prepared.
 func TestLanguages(t *testing.T) {
-	replay, tmp, db, stopDB := setup(t)
+	reqtape, tmp, db, stopDB := setup(t)
 	sessions, ids := map[string]*session{}, map[string]string{}
 	for name, command := range languages(t, tmp) {
-		s := record(t, replay, filepath.Join(tmp, "tapes-"+name), db, command, nil, nil)
+		s := record(t, reqtape, filepath.Join(tmp, "tapes-"+name), db, command, nil, nil)
 		s.get(t, "/order?id=1", 200)
 		s.get(t, "/order?id=2", 500)
 		ids[name] = s.newest(t, 1)
@@ -316,7 +316,7 @@ func TestLanguages(t *testing.T) {
 		sessions[name] = s
 	}
 	count := func() string {
-		return query(t, exec.Command(filepath.Join(os.Getenv("REPLAY_MYSQL_BIN"), "mysql"), "--no-defaults", "-h127.0.0.1", "-P"+port(db), "-uroot", "-N", "-e", "SELECT COUNT(*) FROM demo.views"))
+		return query(t, exec.Command(filepath.Join(os.Getenv("REQTAPE_MYSQL_BIN"), "mysql"), "--no-defaults", "-h127.0.0.1", "-P"+port(db), "-uroot", "-N", "-e", "SELECT COUNT(*) FROM demo.views"))
 	}
 	for _, s := range sessions {
 		s.readOnly(t, "/order?id=2", count, "--db", db, "--set", "DB_PORT={mysql_port}", "--set", "APP_PORT={app_port}")
@@ -342,13 +342,13 @@ func looksUp(e *tape.Event, id string) bool {
 
 // Parallel requests must not leak into each other's recordings.
 func TestConcurrent(t *testing.T) {
-	replay, tmp, db, _ := setup(t)
+	reqtape, tmp, db, _ := setup(t)
 	for name, command := range languages(t, tmp) {
 		t.Run(name, func(t *testing.T) {
 			front, tapes := freeAddr(t), filepath.Join(tmp, "parallel-"+name)
 			args := []string{"record", "--all", "--workers", "4", "--dir", tapes, "--listen", front, "--db", db,
 				"--set", "DB_PORT={mysql_port}", "--set", "APP_PORT={app_port}", "--"}
-			stop := start(t, front, nil, replay, append(args, command...)...)
+			stop := start(t, front, nil, reqtape, append(args, command...)...)
 			const n = 40
 			errs := make(chan error, n)
 			for i := range n {
@@ -421,7 +421,7 @@ const (
 // The app talks to example.com, which a proxy in front of the recorder maps to a
 // local server. Replays must never reach that server.
 func TestOutboundLanguages(t *testing.T) {
-	replay, tmp, db, stopDB := setup(t)
+	reqtape, tmp, db, stopDB := setup(t)
 	var hits atomic.Int32
 	api := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Add(1)
@@ -466,7 +466,7 @@ func TestOutboundLanguages(t *testing.T) {
 			apiURL = "API_URL=http://example.com" // SSL_CERT_FILE is ignored there
 		}
 		before := hits.Load()
-		s := record(t, replay, filepath.Join(tmp, "tapes-"+name), db, command, upstream, []string{apiURL}, "--upstream-ca", ca)
+		s := record(t, reqtape, filepath.Join(tmp, "tapes-"+name), db, command, upstream, []string{apiURL}, "--upstream-ca", ca)
 		s.get(t, "/pay", 500)
 		id := s.newest(t, 1)
 		s.stopApp()

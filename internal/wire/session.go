@@ -4,9 +4,9 @@ import (
 	"encoding/binary"
 	"slices"
 
-	"replay/internal/mongowire"
-	"replay/internal/pgwire"
-	"replay/internal/resp"
+	"github.com/mustafaomereser/reqtape/internal/mongowire"
+	"github.com/mustafaomereser/reqtape/internal/pgwire"
+	"github.com/mustafaomereser/reqtape/internal/resp"
 )
 
 // Command is a client command without its connection-specific statement ID. Op is

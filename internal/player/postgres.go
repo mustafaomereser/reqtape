@@ -10,9 +10,9 @@ import (
 	"strconv"
 	"strings"
 
-	"replay/internal/pgwire"
-	"replay/internal/tape"
-	"replay/internal/wire"
+	"github.com/mustafaomereser/reqtape/internal/pgwire"
+	"github.com/mustafaomereser/reqtape/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/wire"
 )
 
 // ServePostgres is a PostgreSQL server that answers from the recording.
@@ -149,7 +149,7 @@ func (c *pgConn) handle(m pgwire.Message) error {
 	case pgwire.Execute:
 		portal, limit := c.session.Execute(m)
 		if portal == nil || portal.Stmt == nil {
-			c.fail(pgwire.Fail("34000", "replay: portal does not exist"))
+			c.fail(pgwire.Fail("34000", "reqtape: portal does not exist"))
 			return nil
 		}
 		res := c.open[portal]
@@ -187,7 +187,7 @@ func (c *pgConn) describe(st *pgwire.Stmt, portal *pgwire.Portal) {
 		c.open[portal] = res
 		c.send(res.fields)
 	default:
-		c.fail(pgwire.Fail("26000", "replay: statement does not exist"))
+		c.fail(pgwire.Fail("26000", "reqtape: statement does not exist"))
 	}
 }
 
@@ -212,7 +212,7 @@ func (c *pgConn) find(cmd wire.Command) []pgwire.Message {
 		return out
 	}
 	if kind == tape.Missing {
-		return []pgwire.Message{pgwire.Fail("XX000", "replay: query was not recorded: "+string(cmd.Query))}
+		return []pgwire.Message{pgwire.Fail("XX000", "reqtape: query was not recorded: "+string(cmd.Query))}
 	}
 	if cmd.Op == pgwire.Describe {
 		return []pgwire.Message{parameters(cmd), pgwire.New(pgwire.NoData)}

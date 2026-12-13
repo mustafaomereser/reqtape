@@ -13,16 +13,16 @@ import (
 	"testing"
 	"time"
 
-	"replay/internal/outbound"
-	"replay/internal/player"
-	"replay/internal/recorder"
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/outbound"
+	"github.com/mustafaomereser/reqtape/internal/player"
+	"github.com/mustafaomereser/reqtape/internal/recorder"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 // proxyClient starts an outbound proxy and returns a client that uses it.
 func proxyClient(t *testing.T, h http.Handler) *http.Client {
 	t.Helper()
-	ca, err := outbound.NewCA()
+	ca, err := outbound.NewCA(time.Now())
 	if err != nil {
 		t.Fatal(err)
 	}

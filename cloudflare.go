@@ -13,18 +13,18 @@ import (
 	"syscall"
 	"time"
 
-	"replay/internal/edge"
-	"replay/internal/proc"
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/edge"
+	"github.com/mustafaomereser/reqtape/internal/proc"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 func cloudflare(args []string) error {
 	if len(args) == 0 || args[0] != "init" {
-		return errors.New("usage: replay cloudflare init --route \"example.com/*\"")
+		return errors.New("usage: reqtape cloudflare init --route \"example.com/*\"")
 	}
 	fs := flag.NewFlagSet("cloudflare init", flag.ExitOnError)
-	dir := fs.String("dir", ".replay", "recording directory; gets the key that decrypts captures")
-	out := fs.String("out", "replay-worker", "directory to create for the Worker")
+	dir := fs.String("dir", ".reqtape", "recording directory; gets the key that decrypts captures")
+	out := fs.String("out", "reqtape-worker", "directory to create for the Worker")
 	routes := &settings{}
 	fs.Func("route", "requests to watch, e.g. \"example.com/*\"; repeatable", func(s string) error {
 		*routes = append(*routes, s)
@@ -42,7 +42,7 @@ func cloudflare(args []string) error {
      npx wrangler deploy
   2. In the Cloudflare dashboard, set the Worker's route to "Fail open". Otherwise
      the site shows errors once the daily request limit of the free plan is reached.
-  3. replay fetch
+  3. reqtape fetch
 
 %s decrypts the captures. Keep it, and keep it secret.
 `, *out, *out, filepath.Join(*dir, "cloudflare.json"))
@@ -51,7 +51,7 @@ func cloudflare(args []string) error {
 
 func fetch(args []string) error {
 	fs := flag.NewFlagSet("fetch", flag.ExitOnError)
-	dir := fs.String("dir", ".replay", "recording directory")
+	dir := fs.String("dir", ".reqtape", "recording directory")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
@@ -90,7 +90,7 @@ func reproduce(args []string) (int, error) {
 		command = commandArgs(fs.Args()[1:])
 	}
 	if fs.NArg() == 0 || len(command) == 0 {
-		return 2, errors.New("a capture ID (see replay fetch) and a command that starts the app are required")
+		return 2, errors.New("a capture ID (see reqtape fetch) and a command that starts the app are required")
 	}
 	capture, err := edge.Load(*c.dir, fs.Arg(0))
 	if err != nil {
@@ -139,7 +139,7 @@ func reproduce(args []string) (int, error) {
 		}
 		return 1, nil
 	}
-	fmt.Printf("REPRODUCED. Fix the code, then run it without the databases:\n  replay run %s -- ...\n", saved.ID)
+	fmt.Printf("REPRODUCED. Fix the code, then run it without the databases:\n  reqtape run %s -- ...\n", saved.ID)
 	return 0, nil
 }
 

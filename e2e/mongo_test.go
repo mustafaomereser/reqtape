@@ -11,18 +11,18 @@ import (
 	"strings"
 	"testing"
 
-	"replay/internal/mongowire"
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/mongowire"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
-// The servers have to be running: REPLAY_MONGO is the address of the primary of a
-// replica set, REPLAY_MONGO_LOGIN that of a server with the user root:mongo-hunter2.
+// The servers have to be running: REQTAPE_MONGO is the address of the primary of a
+// replica set, REQTAPE_MONGO_LOGIN that of a server with the user root:mongo-hunter2.
 func TestMongo(t *testing.T) {
-	replicaSet, login := os.Getenv("REPLAY_MONGO"), os.Getenv("REPLAY_MONGO_LOGIN")
+	replicaSet, login := os.Getenv("REQTAPE_MONGO"), os.Getenv("REQTAPE_MONGO_LOGIN")
 	if replicaSet == "" || login == "" {
-		t.Skip("REPLAY_MONGO or REPLAY_MONGO_LOGIN is not set")
+		t.Skip("REQTAPE_MONGO or REQTAPE_MONGO_LOGIN is not set")
 	}
-	replay, tmp, db, stopDB := setup(t)
+	reqtape, tmp, db, stopDB := setup(t)
 	set := []string{"--set", "DB_PORT={mysql_port}", "--set", "APP_PORT={app_port}", "--set"}
 	sessions, ids := map[string]*session{}, map[string]string{}
 	for name, command := range languages(t, tmp) {
@@ -37,9 +37,9 @@ func TestMongo(t *testing.T) {
 		if name == "php" || name == "python" {
 			server, url = login, "MONGO=mongodb://root:mongo-hunter2@{mongo}/"
 		}
-		s := &session{replay: replay, tapes: filepath.Join(tmp, "tapes-"+name), front: freeAddr(t), command: command}
+		s := &session{reqtape: reqtape, tapes: filepath.Join(tmp, "tapes-"+name), front: freeAddr(t), command: command}
 		args := append([]string{"record", "--workers", "1", "--dir", s.tapes, "--listen", s.front, "--db", db, "--mongo", server}, append(set, url)...)
-		stop := start(t, s.front, nil, replay, append(append(args, "--"), command...)...)
+		stop := start(t, s.front, nil, reqtape, append(append(args, "--"), command...)...)
 		s.get(t, "/doc?id=a", 500)
 		s.newest(t, 1)
 		s.get(t, "/doc?id=b", 500)
@@ -74,7 +74,7 @@ func TestMongo(t *testing.T) {
 			for mode, want := range map[string]string{"": "STILL FAILING", "fixed": "FIXED"} {
 				args := append([]string{"run", "--dir", s.tapes, "--app", freeAddr(t), "--db-listen", freeAddr(t), "--mongo-listen", freeAddr(t), "--out-listen", freeAddr(t)},
 					append(set, "MONGO=mongodb://{mongo}/")...)
-				cmd := exec.Command(replay, append(append(args, ids[name], "--"), s.command...)...)
+				cmd := exec.Command(reqtape, append(append(args, ids[name], "--"), s.command...)...)
 				cmd.Env = append(os.Environ(), "DEMO_MODE="+mode)
 				out, _ := cmd.CombinedOutput()
 				t.Logf("\n%s", out)

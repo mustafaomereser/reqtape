@@ -10,12 +10,13 @@ import (
 	"net/http"
 	"os"
 	"slices"
+	"time"
 
-	"replay/internal/appenv"
-	"replay/internal/mask"
-	"replay/internal/outbound"
-	"replay/internal/recorder"
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/appenv"
+	"github.com/mustafaomereser/reqtape/internal/mask"
+	"github.com/mustafaomereser/reqtape/internal/outbound"
+	"github.com/mustafaomereser/reqtape/internal/recorder"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 // recordSettings are the flags shared by the commands that record.
@@ -41,7 +42,7 @@ func recordFlags(fs *flag.FlagSet) recordSettings {
 	}
 }
 
-// kit has what every recorder of one replay process shares.
+// kit has what every recorder of one reqtape process shares.
 type kit struct {
 	envDir    string // certificate and settings for the app
 	others    map[string]string
@@ -63,7 +64,7 @@ func (f recordSettings) kit(c common, envDir string, readOnly bool) (*kit, error
 		}
 	}
 	if readOnly && len(k.others) > 0 {
-		return nil, errors.New("--tcp is not possible read-only: replay does not know which requests of such a service change data")
+		return nil, errors.New("--tcp is not possible read-only: reqtape does not know which requests of such a service change data")
 	}
 	roots, err := loadRoots(*f.upstreamCA)
 	if err != nil {
@@ -78,7 +79,7 @@ func (f recordSettings) kit(c common, envDir string, readOnly bool) (*kit, error
 	if k.transport, err = upstream(roots, *c.outListen); err != nil {
 		return nil, err
 	}
-	if k.ca, err = outbound.NewCA(); err != nil {
+	if k.ca, err = outbound.NewCA(time.Now()); err != nil {
 		return nil, err
 	}
 	if err := tape.Init(*c.dir); err != nil {

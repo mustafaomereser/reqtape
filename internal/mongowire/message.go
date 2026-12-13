@@ -201,7 +201,7 @@ func (m *Message) Format() ([]byte, error) {
 }
 
 // clusterFields make a driver connect to the members of a replica set directly,
-// past replay.
+// past reqtape.
 var clusterFields = []string{"setName", "setVersion", "hosts", "passives", "arbiters", "primary", "me", "tags",
 	"electionId", "lastWrite", "topologyVersion", "secondary", "isreplicaset", "compression"}
 

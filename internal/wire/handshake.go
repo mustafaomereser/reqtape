@@ -52,7 +52,7 @@ func RestrictClient(b []byte) error {
 	return nil
 }
 
-// Greeting is the replay server's greeting. Passwords are not checked.
+// Greeting is the reqtape server's greeting. Passwords are not checked.
 func Greeting(version string) []byte {
 	const caps uint32 = 1 | 2 | 4 | 8 | 1<<8 | 1<<9 | 1<<13 | 1<<15 | 1<<16 | 1<<17 | 1<<18 | 1<<19 | 1<<20 | 1<<21
 	b := append([]byte{10}, version...)

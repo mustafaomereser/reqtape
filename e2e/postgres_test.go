@@ -10,15 +10,15 @@ import (
 	"testing"
 	"time"
 
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 // startPostgres starts a throwaway PostgreSQL server that asks for a password.
 func startPostgres(t *testing.T, tmp, cert, key string) (addr string, stop func()) {
 	t.Helper()
-	bin := os.Getenv("REPLAY_POSTGRES_BIN")
+	bin := os.Getenv("REQTAPE_POSTGRES_BIN")
 	if bin == "" {
-		t.Skip("REPLAY_POSTGRES_BIN is not set")
+		t.Skip("REQTAPE_POSTGRES_BIN is not set")
 	}
 	exe := ""
 	if runtime.GOOS == "windows" {
@@ -55,7 +55,7 @@ func startPostgres(t *testing.T, tmp, cert, key string) (addr string, stop func(
 }
 
 func psql(addr string, args ...string) *exec.Cmd {
-	cmd := exec.Command(filepath.Join(os.Getenv("REPLAY_POSTGRES_BIN"), "psql"), append([]string{"-X", "-v", "ON_ERROR_STOP=1", "-1", "-h", "127.0.0.1", "-p", port(addr), "-U", "demo", "-d", "postgres"}, args...)...)
+	cmd := exec.Command(filepath.Join(os.Getenv("REQTAPE_POSTGRES_BIN"), "psql"), append([]string{"-X", "-v", "ON_ERROR_STOP=1", "-1", "-h", "127.0.0.1", "-p", port(addr), "-U", "demo", "-d", "postgres"}, args...)...)
 	cmd.Env = append(os.Environ(), "PGPASSWORD=secret", "PGCLIENTENCODING=UTF8")
 	return cmd
 }
@@ -64,7 +64,7 @@ func TestPostgres(t *testing.T) {
 	tmp := t.TempDir()
 	cert, key := certificate(t, tmp)
 	db, stopDB := startPostgres(t, tmp, cert, key)
-	replay := buildReplay(t, tmp)
+	reqtape := buildReplay(t, tmp)
 	commands := map[string][]string{"php": {"php", "-S", "{app}", "app/postgres.php"}}
 	for name, command := range languages(t, tmp) {
 		switch name {
@@ -78,7 +78,7 @@ func TestPostgres(t *testing.T) {
 	}
 	address := func(name string) string {
 		if strings.HasSuffix(name, "csharp") {
-			return db // Npgsql cannot log in when only replay's own connection uses TLS
+			return db // Npgsql cannot log in when only reqtape's own connection uses TLS
 		}
 		return maybeTLS(name, db)
 	}
@@ -86,9 +86,9 @@ func TestPostgres(t *testing.T) {
 	sessions, ids := map[string]*session{}, map[string]string{}
 	signup := ""
 	for name, command := range commands {
-		s := &session{replay: replay, tapes: filepath.Join(tmp, "tapes-"+name), front: freeAddr(t), command: command}
+		s := &session{reqtape: reqtape, tapes: filepath.Join(tmp, "tapes-"+name), front: freeAddr(t), command: command}
 		args := append([]string{"record", "--workers", "1", "--dir", s.tapes, "--listen", s.front, "--pg", address(name), "--upstream-ca", cert}, set...)
-		stop := start(t, s.front, nil, replay, append(append(args, "--"), command...)...)
+		stop := start(t, s.front, nil, reqtape, append(append(args, "--"), command...)...)
 		if name == "php" {
 			s.get(t, "/signup?email=ada@example.com", 500)
 			signup = s.newest(t, 1)
@@ -125,7 +125,7 @@ func TestPostgres(t *testing.T) {
 	run := func(t *testing.T, name, id, mode, want string) {
 		s := sessions[name]
 		args := append([]string{"run", "--dir", s.tapes, "--app", freeAddr(t), "--pg-listen", freeAddr(t), "--db-listen", freeAddr(t), "--out-listen", freeAddr(t)}, set...)
-		cmd := exec.Command(replay, append(append(args, id, "--"), s.command...)...)
+		cmd := exec.Command(reqtape, append(append(args, id, "--"), s.command...)...)
 		cmd.Env = append(os.Environ(), "DEMO_MODE="+mode)
 		out, _ := cmd.CombinedOutput()
 		t.Logf("\n%s", out)

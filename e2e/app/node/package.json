@@ -1,1 +1,1 @@
-{ "name": "replay-e2e-node", "private": true, "dependencies": { "mongodb": "^7", "mysql2": "^3", "pg": "^8", "redis": "^5" } }
+{ "name": "reqtape-e2e-node", "private": true, "dependencies": { "mongodb": "^7", "mysql2": "^3", "pg": "^8", "redis": "^5" } }

@@ -8,8 +8,8 @@ import (
 	"net/http"
 	"time"
 
-	"replay/internal/outbound"
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/outbound"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 // Outbound forwards and records the calls the app makes to other services.

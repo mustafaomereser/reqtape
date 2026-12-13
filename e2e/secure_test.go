@@ -25,7 +25,7 @@ func certificate(t *testing.T, dir string) (cert, key string) {
 		t.Fatal(err)
 	}
 	template := &x509.Certificate{
-		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "replay test"}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
+		SerialNumber: big.NewInt(1), Subject: pkix.Name{CommonName: "reqtape test"}, IPAddresses: []net.IP{net.IPv4(127, 0, 0, 1)},
 		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour), IsCA: true, BasicConstraintsValid: true,
 	}
 	der, err := x509.CreateCertificate(rand.Reader, template, template, &private.PublicKey, private)
@@ -78,7 +78,7 @@ func (s *session) readOnly(t *testing.T, path string, count func() string, flags
 		}
 		args = append(args, c)
 	}
-	stop := start(t, front, []string{"DEMO_MODE=fixed"}, s.replay, args...)
+	stop := start(t, front, []string{"DEMO_MODE=fixed"}, s.reqtape, args...)
 	defer stop()
 	(&session{front: front}).get(t, path, 200)
 	if after := count(); after != before {
@@ -87,15 +87,15 @@ func (s *session) readOnly(t *testing.T, path string, count func() string, flags
 }
 
 // MySQL 8 logs in differently than MariaDB. Over TLS it wants the password itself;
-// without, encrypted with its key. REPLAY_MYSQL8 is the address of a server with
+// without, encrypted with its key. REQTAPE_MYSQL8 is the address of a server with
 // the user root:mysql-hunter2 and the data of app/mysql.sql.
 func TestMySQL8(t *testing.T) {
-	db := os.Getenv("REPLAY_MYSQL8")
+	db := os.Getenv("REQTAPE_MYSQL8")
 	if db == "" {
-		t.Skip("REPLAY_MYSQL8 is not set")
+		t.Skip("REQTAPE_MYSQL8 is not set")
 	}
 	tmp := t.TempDir()
-	replay := buildReplay(t, tmp)
+	reqtape := buildReplay(t, tmp)
 	set := []string{"--set", "DB_PORT={mysql_port}", "--set", "APP_PORT={app_port}", "--set", "DB_PASSWORD=mysql-hunter2"}
 	for name, command := range languages(t, tmp) {
 		if name == "ruby" {
@@ -105,16 +105,16 @@ func TestMySQL8(t *testing.T) {
 			t.Run(name+"-"+scheme, func(t *testing.T) {
 				// Forgets the logins that the server has already checked.
 				query(t, exec.Command("docker", "exec", "mysql8", "mysql", "-h127.0.0.1", "-uroot", "-pmysql-hunter2", "-e", "FLUSH PRIVILEGES"))
-				s := &session{replay: replay, tapes: filepath.Join(tmp, name+scheme), front: freeAddr(t), command: command}
+				s := &session{reqtape: reqtape, tapes: filepath.Join(tmp, name+scheme), front: freeAddr(t), command: command}
 				args := append([]string{"record", "--workers", "1", "--dir", s.tapes, "--listen", s.front, "--db", prefix + db}, set...)
-				stop := start(t, s.front, nil, replay, append(append(args, "--"), command...)...)
+				stop := start(t, s.front, nil, reqtape, append(append(args, "--"), command...)...)
 				s.get(t, "/order?id=1", 200)
 				s.get(t, "/order?id=2", 500)
 				id := s.newest(t, 1)
 				stop()
 				for mode, want := range map[string]string{"": "STILL FAILING", "fixed": "FIXED"} {
 					args := append([]string{"run", "--dir", s.tapes, "--app", freeAddr(t), "--db-listen", freeAddr(t), "--out-listen", freeAddr(t)}, set...)
-					cmd := exec.Command(replay, append(append(args, id, "--"), command...)...)
+					cmd := exec.Command(reqtape, append(append(args, id, "--"), command...)...)
 					cmd.Env = append(os.Environ(), "DEMO_MODE="+mode)
 					out, _ := cmd.CombinedOutput()
 					if !strings.Contains(string(out), "\n"+want) {

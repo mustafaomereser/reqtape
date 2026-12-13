@@ -16,9 +16,9 @@ import (
 	"reflect"
 	"sync"
 
-	"replay/internal/outbound"
-	"replay/internal/tape"
-	"replay/internal/wire"
+	"github.com/mustafaomereser/reqtape/internal/outbound"
+	"github.com/mustafaomereser/reqtape/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/wire"
 )
 
 type Verdict int
@@ -170,7 +170,7 @@ func (p *Player) serve(conn net.Conn) error {
 	r, w := bufio.NewReader(conn), bufio.NewWriter(conn)
 	version := p.tape.ServerVersion
 	if version == "" {
-		version = "8.0.0-replay"
+		version = "8.0.0-reqtape"
 	}
 	if _, err := wire.WritePacket(conn, 0, wire.Greeting(version)); err != nil {
 		return err
@@ -180,7 +180,7 @@ func (p *Player) serve(conn net.Conn) error {
 		return err
 	}
 	if err := wire.RestrictClient(hello.Payload); err != nil {
-		wire.WritePacket(conn, hello.Seq+1, wire.Error("replay: "+err.Error()))
+		wire.WritePacket(conn, hello.Seq+1, wire.Error("reqtape: "+err.Error()))
 		return err
 	}
 	if _, err := wire.WritePacket(conn, hello.Seq+1, wire.OK(0, wire.StatusAutocommit)); err != nil {
@@ -274,7 +274,7 @@ func (p *Player) answer(c wire.Command, status uint16) ([][]byte, bool) {
 	case e != nil:
 		return e.Response, true
 	case kind == tape.Missing:
-		return [][]byte{wire.Error("replay: query was not recorded: " + string(c.Query))}, false
+		return [][]byte{wire.Error("reqtape: query was not recorded: " + string(c.Query))}, false
 	case kind == tape.Assumed && c.Op == wire.ComStmtPrepare:
 		return wire.PrepareOK(tape.Params(c.Query)), false
 	case kind == tape.Assumed:

@@ -8,7 +8,7 @@ import (
 	"os"
 	"time"
 
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 // moreWait is how long to wait for the rest of a request when what has arrived

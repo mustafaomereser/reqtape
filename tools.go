@@ -15,22 +15,22 @@ import (
 	"syscall"
 	"time"
 
-	"replay/internal/player"
-	"replay/internal/proc"
-	"replay/internal/tape"
-	"replay/internal/view"
+	"github.com/mustafaomereser/reqtape/internal/player"
+	"github.com/mustafaomereser/reqtape/internal/proc"
+	"github.com/mustafaomereser/reqtape/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/view"
 )
 
 var version = "development" // set when a release is built
 
 func show(args []string) error {
 	fs := flag.NewFlagSet("show", flag.ExitOnError)
-	dir := fs.String("dir", ".replay", "recording directory")
+	dir := fs.String("dir", ".reqtape", "recording directory")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("recording ID required (see replay list)")
+		return errors.New("recording ID required (see reqtape list)")
 	}
 	t, err := tape.Load(*dir, fs.Arg(0))
 	if err != nil {
@@ -42,7 +42,7 @@ func show(args []string) error {
 
 func ui(args []string) error {
 	fs := flag.NewFlagSet("ui", flag.ExitOnError)
-	dir := fs.String("dir", ".replay", "recording directory")
+	dir := fs.String("dir", ".reqtape", "recording directory")
 	listen := fs.String("ui-listen", "127.0.0.1:7357", "address of the web page; recordings are confidential, so keep it local")
 	if _, err := parse(fs, args); err != nil {
 		return err
@@ -54,15 +54,15 @@ func ui(args []string) error {
 
 func keep(args []string) error {
 	fs := flag.NewFlagSet("keep", flag.ExitOnError)
-	dir := fs.String("dir", ".replay", "recording directory")
-	tests := fs.String("tests", "replay-tests", "directory of the tests")
+	dir := fs.String("dir", ".reqtape", "recording directory")
+	tests := fs.String("tests", "reqtape-tests", "directory of the tests")
 	expect := fs.Int("expect", 0, "status the fixed app must answer with (default: anything below 500)")
 	unmasked := fs.Bool("unmasked", false, "keep the recording even if it was made with --no-mask")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
 	if fs.NArg() != 1 {
-		return errors.New("recording ID required (see replay list)")
+		return errors.New("recording ID required (see reqtape list)")
 	}
 	t, err := tape.Load(*dir, fs.Arg(0))
 	if err != nil {
@@ -75,15 +75,16 @@ func keep(args []string) error {
 	if err := tape.Keep(*tests, t); err != nil {
 		return err
 	}
-	fmt.Printf("Kept in %s. Masking is a best effort, so look through it before you commit it:\n  replay show --dir %[1]s %s\n", *tests, t.ID)
+	fmt.Printf("Kept in %s. Masking is a best effort, so look through it before you commit it:\n  reqtape show --dir %[1]s %s\n", *tests, t.ID)
 	return nil
 }
 
 func test(args []string) (int, error) {
 	fs := flag.NewFlagSet("test", flag.ExitOnError)
 	c := commonFlags(fs)
-	tests := fs.String("tests", "replay-tests", "directory of the tests")
+	tests := fs.String("tests", "reqtape-tests", "directory of the tests")
 	timeout := fs.Duration("timeout", 30*time.Second, "maximum time for each test")
+	c.freeze = freezeFlag(fs)
 	command, err := parse(fs, args)
 	if err != nil {
 		return 2, err
@@ -99,7 +100,7 @@ func test(args []string) (int, error) {
 		return 2, err
 	}
 	if len(list) == 0 {
-		return 2, fmt.Errorf("no tests in %s (see replay keep)", *tests)
+		return 2, fmt.Errorf("no tests in %s (see reqtape keep)", *tests)
 	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
@@ -155,7 +156,7 @@ func test(args []string) (int, error) {
 
 func remove(args []string) error {
 	fs := flag.NewFlagSet("rm", flag.ExitOnError)
-	dir := fs.String("dir", ".replay", "recording directory")
+	dir := fs.String("dir", ".reqtape", "recording directory")
 	older := fs.Duration("older-than", 0, "delete all recordings older than this, e.g. 168h")
 	if _, err := parse(fs, args); err != nil {
 		return err
@@ -186,7 +187,7 @@ func remove(args []string) error {
 // sendNotice leaves out the query string, which may contain personal data.
 func sendNotice(url string, t *tape.Tape) {
 	path, _, _ := strings.Cut(t.Request.URI, "?")
-	b, err := json.Marshal(map[string]string{"text": fmt.Sprintf("%d %s %s (replay run %s)", t.Response.Status, t.Request.Method, path, t.ID)})
+	b, err := json.Marshal(map[string]string{"text": fmt.Sprintf("%d %s %s (reqtape run %s)", t.Response.Status, t.Request.Method, path, t.ID)})
 	if err != nil {
 		return
 	}

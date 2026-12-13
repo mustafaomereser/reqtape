@@ -5,7 +5,7 @@ import (
 	"sync"
 )
 
-// Exchange is one round trip with a service whose protocol replay does not know:
+// Exchange is one round trip with a service whose protocol reqtape does not know:
 // everything the app sent until the service answered, and that answer. Request is
 // empty when the service speaks first.
 type Exchange struct {

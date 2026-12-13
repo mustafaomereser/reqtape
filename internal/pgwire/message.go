@@ -1,5 +1,5 @@
 // Package pgwire reads and writes the parts of the PostgreSQL protocol (version 3)
-// that replay needs.
+// that reqtape needs.
 package pgwire
 
 import (

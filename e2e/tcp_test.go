@@ -18,10 +18,10 @@ import (
 	"sync"
 	"testing"
 
-	"replay/internal/mask"
-	"replay/internal/player"
-	"replay/internal/recorder"
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/mask"
+	"github.com/mustafaomereser/reqtape/internal/player"
+	"github.com/mustafaomereser/reqtape/internal/recorder"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 func listen(t *testing.T) net.Listener {
@@ -217,12 +217,12 @@ func TestTCP(t *testing.T) {
 }
 
 // Uses the Redis client libraries of every language. The server is a real one if
-// REPLAY_REDIS_SERVER names its program.
+// REQTAPE_REDIS_SERVER names its program.
 func TestRedis(t *testing.T) {
-	replay, tmp, db, stopDB := setup(t)
+	reqtape, tmp, db, stopDB := setup(t)
 	redis, redisTLS, stopRedis := "", "", func() {}
 	cert, key := certificate(t, tmp)
-	if bin := os.Getenv("REPLAY_REDIS_SERVER"); bin != "" {
+	if bin := os.Getenv("REQTAPE_REDIS_SERVER"); bin != "" {
 		redis, redisTLS = freeAddr(t), freeAddr(t)
 		stopRedis = start(t, redis, nil, bin, "--port", port(redis), "--bind", "127.0.0.1", "--save", "", "--dir", tmp, "--requirepass", "redis-hunter2",
 			"--tls-port", port(redisTLS), "--tls-cert-file", cert, "--tls-key-file", key, "--tls-auth-clients", "no")
@@ -248,9 +248,9 @@ func TestRedis(t *testing.T) {
 			t.Log("php skipped: the redis extension is not installed")
 			continue
 		}
-		s := &session{replay: replay, tapes: filepath.Join(tmp, "tapes-"+name), front: freeAddr(t), command: command}
+		s := &session{reqtape: reqtape, tapes: filepath.Join(tmp, "tapes-"+name), front: freeAddr(t), command: command}
 		args := append([]string{"record", "--workers", "1", "--dir", s.tapes, "--listen", s.front, "--db", db, "--redis", address(name), "--upstream-ca", cert}, set...)
-		stop := start(t, s.front, nil, replay, append(append(args, "--"), command...)...)
+		stop := start(t, s.front, nil, reqtape, append(append(args, "--"), command...)...)
 		s.get(t, "/store?key=a", 500) // some clients connect here and keep the connection
 		s.newest(t, 1)
 		s.get(t, "/store?key=b", 500)
@@ -304,7 +304,7 @@ func TestRedis(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			for mode, want := range map[string]string{"": "STILL FAILING", "fixed": "FIXED"} {
 				args := append([]string{"run", "--dir", s.tapes, "--app", freeAddr(t), "--db-listen", freeAddr(t), "--redis-listen", freeAddr(t), "--out-listen", freeAddr(t)}, set...)
-				cmd := exec.Command(replay, append(append(args, ids[name], "--"), s.command...)...)
+				cmd := exec.Command(reqtape, append(append(args, ids[name], "--"), s.command...)...)
 				cmd.Env = append(os.Environ(), "DEMO_MODE="+mode)
 				out, _ := cmd.CombinedOutput()
 				t.Logf("\n%s", out)

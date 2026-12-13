@@ -5,7 +5,7 @@ import (
 	"testing"
 	"time"
 
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 func TestLimits(t *testing.T) {

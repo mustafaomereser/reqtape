@@ -11,9 +11,9 @@ import (
 	"slices"
 	"sync"
 
-	"replay/internal/pgwire"
-	"replay/internal/tape"
-	"replay/internal/wire"
+	"github.com/mustafaomereser/reqtape/internal/pgwire"
+	"github.com/mustafaomereser/reqtape/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/wire"
 )
 
 // ServePostgres runs the PostgreSQL proxy.
@@ -248,7 +248,7 @@ func (s *pgStep) harmless(m pgwire.Message) pgwire.Message {
 		switch {
 		case unlocks.Match(s.query):
 			s.refused = true
-			return pgwire.New(pgwire.Query, []byte("SELECT refused_by_replay\x00")...)
+			return pgwire.New(pgwire.Query, []byte("SELECT refused_by_reqtape\x00")...)
 		case tape.CanAssume(wire.Command{Op: pgwire.Query, Query: s.query}):
 			s.assumed = true
 			return pgwire.New(pgwire.Query, 0) // answered with EmptyQuery
@@ -257,7 +257,7 @@ func (s *pgStep) harmless(m pgwire.Message) pgwire.Message {
 	case pgwire.Parse:
 		if unlocks.Match(s.stmt.Query) {
 			s.refused = true
-			return pgwire.New(pgwire.Parse, []byte("\x00SELECT refused_by_replay\x00\x00\x00")...)
+			return pgwire.New(pgwire.Parse, []byte("\x00SELECT refused_by_reqtape\x00\x00\x00")...)
 		}
 		return readWrite.ReplaceAll(m, []byte("READ ONLY"))
 	case pgwire.Execute:

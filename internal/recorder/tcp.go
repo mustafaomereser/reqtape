@@ -8,13 +8,13 @@ import (
 	"sync"
 	"time"
 
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 const setupExchanges = 3
 
 // ServeTCP forwards and records connections to a service with a request and
-// response protocol that replay does not need to understand.
+// response protocol that reqtape does not need to understand.
 func (r *Recorder) ServeTCP(l net.Listener, service, upstream string) error {
 	for {
 		client, err := l.Accept()

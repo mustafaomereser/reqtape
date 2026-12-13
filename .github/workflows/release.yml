@@ -10,9 +10,9 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-go@v5
-        with: { go-version-file: go.mod }
+      - uses: actions/checkout@v5
+      - uses: actions/setup-go@v6
+        with: { go-version-file: go.mod, cache: false }
       - run: go test ./internal/... .
       - name: Build
         env: { CGO_ENABLED: "0" }
@@ -20,11 +20,11 @@ jobs:
           mkdir dist
           for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
             export GOOS=${target%/*} GOARCH=${target#*/}
-            dir=$(mktemp -d) exe=replay
-            if [ "$GOOS" = windows ]; then exe=replay.exe; fi
+            dir=$(mktemp -d) exe=reqtape
+            if [ "$GOOS" = windows ]; then exe=reqtape.exe; fi
             go build -trimpath -ldflags "-s -w -X main.version=$GITHUB_REF_NAME" -o "$dir/$exe" .
             cp LICENSE README.md "$dir"
-            name=replay_${GITHUB_REF_NAME}_${GOOS}_${GOARCH}
+            name=reqtape_${GITHUB_REF_NAME}_${GOOS}_${GOARCH}
             if [ "$GOOS" = windows ]; then (cd "$dir" && zip -q "$GITHUB_WORKSPACE/dist/$name.zip" ./*); else tar -czf "dist/$name.tar.gz" -C "$dir" .; fi
           done
           (cd dist && sha256sum * > checksums.txt)

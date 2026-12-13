@@ -10,8 +10,8 @@ import (
 	"net"
 	"sync"
 
-	"replay/internal/resp"
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/resp"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 // ServeRedis runs the Redis proxy.

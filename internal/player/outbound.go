@@ -6,7 +6,7 @@ import (
 	"maps"
 	"net/http"
 
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 // Outbound answers the app's calls to other services from the recording.
@@ -19,7 +19,7 @@ func (p *Player) Outbound() http.Handler {
 		url := r.URL.String()
 		c := p.call(r.Method, url, body)
 		if c == nil {
-			http.Error(w, "replay: call was not recorded: "+r.Method+" "+url, http.StatusBadGateway)
+			http.Error(w, "reqtape: call was not recorded: "+r.Method+" "+url, http.StatusBadGateway)
 			return
 		}
 		if c.Status != 0 {

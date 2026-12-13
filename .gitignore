@@ -1,5 +1,6 @@
 *.exe
-.replay/
+.reqtape/
 node_modules/
 .venv/
 .wrangler/
+/reqtape

@@ -111,7 +111,7 @@ func open(private, sealed []byte) (*Capture, error) {
 		return nil, err
 	}
 	salt := append(theirs.Bytes(), key.PublicKey().Bytes()...)
-	secret, err := hkdf.Key(sha256.New, shared, salt, "replay capture 1", 32)
+	secret, err := hkdf.Key(sha256.New, shared, salt, "reqtape capture 1", 32)
 	if err != nil {
 		return nil, err
 	}

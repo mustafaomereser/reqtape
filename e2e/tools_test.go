@@ -11,13 +11,14 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"time"
 
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
-// Everything is set in replay.json; no command gets a flag that could be there.
+// Everything is set in reqtape.json; no command gets a flag that could be there.
 func TestTools(t *testing.T) {
-	replay, tmp, db, stopDB := setup(t)
+	reqtape, tmp, db, stopDB := setup(t)
 	var notices atomic.Int32
 	hook := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if b, _ := io.ReadAll(r.Body); !strings.Contains(string(b), `"500 GET /`) || strings.Contains(string(b), "id=2") {
@@ -39,12 +40,12 @@ func TestTools(t *testing.T) {
 	if err := os.Mkdir(project, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(project, "replay.json"), config, 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(project, "reqtape.json"), config, 0o644); err != nil {
 		t.Fatal(err)
 	}
 	run := func(code int, want string, env []string, args ...string) {
 		t.Helper()
-		cmd := exec.Command(replay, args...)
+		cmd := exec.Command(reqtape, args...)
 		cmd.Dir, cmd.Env = project, append(os.Environ(), env...)
 		out, _ := cmd.CombinedOutput()
 		t.Logf("%s\n%s", args, out)
@@ -54,20 +55,30 @@ func TestTools(t *testing.T) {
 	}
 
 	t.Chdir(project)
-	stop := start(t, front, nil, replay, "record")
-	s := &session{front: front, tapes: ".replay"}
+	stop := start(t, front, nil, reqtape, "record")
+	s := &session{front: front, tapes: ".reqtape"}
 	for range 4 {
 		s.get(t, "/order?id=2", 500)
 	}
 	s.get(t, "/each", 500)
 	newest := s.newest(t, 3) // the limit is 2 of the same
+	s.get(t, "/leap", 500)
+	leap := s.newest(t, 4)
 	stop()
-	if n := notices.Load(); n != 3 {
-		t.Errorf("%d notices, want 3", n)
+	if n := notices.Load(); n != 4 {
+		t.Errorf("%d notices, want 4", n)
 	}
 	stopDB()
-	all, _ := tape.List(".replay")
-	order := all[1].ID
+	all, _ := tape.List(".reqtape")
+	order := all[2].ID
+	if os.Getenv("REQTAPE_FAKETIME") != "" {
+		all[0].Time = time.Date(2024, 2, 29, 12, 0, 0, 0, time.UTC)
+		if err := tape.Save(".reqtape", all[0]); err != nil {
+			t.Fatal(err)
+		}
+		run(1, "STILL FAILING", nil, "run", leap)
+		run(0, "FIXED", nil, "run", "--freeze-clock", leap)
+	}
 
 	run(0, "6×", nil, "show", newest)
 	run(0, `["6"]`, nil, "show", newest)
@@ -77,7 +88,7 @@ func TestTools(t *testing.T) {
 	run(0, "1 of 1 passed", []string{"DEMO_MODE=fixed"}, "test")
 	run(1, "not recorded", []string{"DEMO_MODE=newread"}, "test")
 
-	stopUI := start(t, page, nil, replay, "ui")
+	stopUI := start(t, page, nil, reqtape, "ui")
 	get := func(host, path string) (int, string) {
 		req, _ := http.NewRequest("GET", "http://"+page+path, nil)
 		req.Host = host

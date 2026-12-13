@@ -3,10 +3,10 @@ package tape
 import (
 	"testing"
 
-	"replay/internal/mongowire"
-	"replay/internal/pgwire"
-	"replay/internal/resp"
-	"replay/internal/wire"
+	"github.com/mustafaomereser/reqtape/internal/mongowire"
+	"github.com/mustafaomereser/reqtape/internal/pgwire"
+	"github.com/mustafaomereser/reqtape/internal/resp"
+	"github.com/mustafaomereser/reqtape/internal/wire"
 )
 
 func q(s string) wire.Command { return wire.Command{Op: wire.ComQuery, Query: []byte(s)} }

@@ -1,12 +1,12 @@
-// Created by "replay cloudflare init". It passes every request to the site
+// Created by "reqtape cloudflare init". It passes every request to the site
 // unchanged and keeps an encrypted copy of those that fail with a server error.
 // Nothing in this project is secret: the key that decrypts the copies and the
-// token that downloads them are in .replay/cloudflare.json on your machine.
+// token that downloads them are in .reqtape/cloudflare.json on your machine.
 
 const maxBody = 1 << 20; // larger request bodies are not copied
 const sameEvery = 60_000; // ms between copies of the same failure
 const perMinute = 10; // KV allows 1,000 writes a day on the free plan
-const prefix = '/__replay/captures';
+const prefix = '/__reqtape/captures';
 
 // Answers that Cloudflare gives without reaching the app.
 const notTheApp = new Set([521, 522, 523, 525, 526, 530]);
@@ -41,7 +41,7 @@ export default {
         time: time.toISOString(), method: request.method, uri: url.pathname + url.search, host: url.host,
         headers: [...request.headers], status: response.status, complete,
       };
-      ctx.waitUntil(save(env, time, head, body).catch((e) => console.error('replay:', e.message)));
+      ctx.waitUntil(save(env, time, head, body).catch((e) => console.error('reqtape:', e.message)));
     }
     return response;
   },
@@ -75,7 +75,7 @@ async function seal(publicKey, plain) {
   const shared = await crypto.subtle.deriveBits(
     { name: 'ECDH', public: await crypto.subtle.importKey('raw', theirs, ecdh, false, []) }, pair.privateKey, 256);
   const key = await crypto.subtle.deriveKey(
-    { name: 'HKDF', hash: 'SHA-256', salt: concat(ours, theirs), info: new TextEncoder().encode('replay capture 1') },
+    { name: 'HKDF', hash: 'SHA-256', salt: concat(ours, theirs), info: new TextEncoder().encode('reqtape capture 1') },
     await crypto.subtle.importKey('raw', shared, 'HKDF', false, ['deriveKey']),
     { name: 'AES-GCM', length: 256 }, false, ['encrypt']);
   const sealed = await crypto.subtle.encrypt({ name: 'AES-GCM', iv: new Uint8Array(12) }, key, plain);

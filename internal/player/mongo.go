@@ -6,9 +6,9 @@ import (
 	"strconv"
 	"time"
 
-	"replay/internal/mongowire"
-	"replay/internal/tape"
-	"replay/internal/wire"
+	"github.com/mustafaomereser/reqtape/internal/mongowire"
+	"github.com/mustafaomereser/reqtape/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/wire"
 )
 
 // ServeMongo is a MongoDB server that answers from the recording.
@@ -53,7 +53,7 @@ func (p *Player) mongoAnswer(m *mongowire.Message) ([]byte, error) {
 		return p.mongoHello(), nil
 	case mongowire.Login(name):
 		// Drivers also verify the server, which takes the real password.
-		return mongoError(18, "replay cannot log clients in: use a connection string without user and password"), nil
+		return mongoError(18, "reqtape cannot log clients in: use a connection string without user and password"), nil
 	}
 	query, err := m.Format()
 	if err != nil {
@@ -64,7 +64,7 @@ func (p *Player) mongoAnswer(m *mongowire.Message) ([]byte, error) {
 	case e != nil:
 		return e.Response[0], nil
 	case kind == tape.Missing:
-		return mongoError(8000, "replay: command was not recorded: "+string(query[:min(len(query), 300)])), nil
+		return mongoError(8000, "reqtape: command was not recorded: "+string(query[:min(len(query), 300)])), nil
 	case kind == tape.Assumed:
 		return mongowire.Document(mongowire.Int("n", 1), mongowire.Int("nModified", 1), ok), nil
 	}

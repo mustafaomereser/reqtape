@@ -1,4 +1,4 @@
-// replay records failing requests in production and replays them locally,
+// reqtape records failing requests in production and replays them locally,
 // without the database or the services they talked to.
 package main
 
@@ -22,41 +22,41 @@ import (
 	"syscall"
 	"time"
 
-	"replay/internal/appenv"
-	"replay/internal/outbound"
-	"replay/internal/player"
-	"replay/internal/proc"
-	"replay/internal/recorder"
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/appenv"
+	"github.com/mustafaomereser/reqtape/internal/outbound"
+	"github.com/mustafaomereser/reqtape/internal/player"
+	"github.com/mustafaomereser/reqtape/internal/proc"
+	"github.com/mustafaomereser/reqtape/internal/recorder"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 const usage = `Usage:
-  replay record [flags] [-- cmd]         record requests; cmd starts the app
-  replay env    [flags]                  print the environment the recorded app needs
-  replay list   [--dir .replay]          list recordings
-  replay show   <id>                     show what happened during a recording
-  replay ui                              the same in the browser
-  replay run    [flags] <id> [-- cmd]    replay a recording; cmd starts the app
-  replay keep   [--expect 200] <id>      turn a recording into a test in replay-tests
-  replay test   [flags] [-- cmd]         replay all tests
-  replay rm     <id>...                  delete recordings
-  replay rm     --older-than 168h        delete old recordings
-  replay version
+  reqtape record [flags] [-- cmd]         record requests; cmd starts the app
+  reqtape env    [flags]                  print the environment the recorded app needs
+  reqtape list   [--dir .reqtape]          list recordings
+  reqtape show   <id>                     show what happened during a recording
+  reqtape ui                              the same in the browser
+  reqtape run    [flags] <id> [-- cmd]    replay a recording; cmd starts the app
+  reqtape keep   [--expect 200] <id>      turn a recording into a test in reqtape-tests
+  reqtape test   [flags] [-- cmd]         replay all tests
+  reqtape rm     <id>...                  delete recordings
+  reqtape rm     --older-than 168h        delete old recordings
+  reqtape version
 
-For sites behind Cloudflare whose hosting cannot run replay:
-  replay cloudflare init --route "example.com/*"   create a Worker that captures failing requests
-  replay fetch     [--dir .replay]                 download and list captured requests
-  replay reproduce [flags] <capture> -- cmd        run one against the real databases, read-only,
-                                                   and record it for replay run
+For sites behind Cloudflare whose hosting cannot run reqtape:
+  reqtape cloudflare init --route "example.com/*"   create a Worker that captures failing requests
+  reqtape fetch     [--dir .reqtape]                 download and list captured requests
+  reqtape reproduce [flags] <capture> -- cmd        run one against the real databases, read-only,
+                                                   and record it for reqtape run
 
 In cmd and --set, {app}, {app_port}, {mysql} and {mysql_port} are replaced with
 the addresses the app has to use. --pg adds {postgres} and {postgres_port},
 --redis and --mongo work the same way, and --tcp NAME=... adds {NAME} and {NAME_port}.
 
-Flags and cmd can also come from replay.json in the current directory:
+Flags and cmd can also come from reqtape.json in the current directory:
   {"cmd": ["php", "-S", "{app}"], "set": ["DB_PORT={mysql_port}"], "db": "127.0.0.1:3306"}
 
-Run "replay <command> -h" for flags.
+Run "reqtape <command> -h" for flags.
 
 Exit codes of run: 0 fixed or same, 1 still failing or different,
 2 could not run, 3 recording is incomplete. reproduce exits with 1 when the
@@ -112,6 +112,7 @@ type common struct {
 	dir, app, outListen *string
 	listen              map[string]*string // by database
 	set                 *settings
+	freeze              *bool // only for replays
 }
 
 // settings collects repeated --set KEY=VALUE flags.
@@ -173,7 +174,7 @@ func commonFlags(fs *flag.FlagSet) common {
 	fs.Var(set, "set", "environment variable for the started app, as KEY=VALUE; repeatable")
 	return common{
 		set: set,
-		dir: fs.String("dir", ".replay", "recording directory"),
+		dir: fs.String("dir", ".reqtape", "recording directory"),
 		app: fs.String("app", "127.0.0.1:8000", "address of the app"),
 		listen: map[string]*string{
 			"mysql":    fs.String("db-listen", "127.0.0.1:3307", "MySQL address the app connects to"),
@@ -211,7 +212,7 @@ func record(args []string) error {
 	}
 
 	// Registered before any app starts: apps have their own process group, so only
-	// replay gets the signal and has to stop them.
+	// reqtape gets the signal and has to stop them.
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer cancel()
 
@@ -248,7 +249,7 @@ func record(args []string) error {
 		for _, name := range slices.Sorted(maps.Keys(addrs)) {
 			fmt.Printf("%-9s %s\n", name, addrs[name])
 		}
-		fmt.Printf("%-9s %s\n\nStart the app after this, with the variables from \"replay env\".\n\n", "outbound", *c.outListen)
+		fmt.Printf("%-9s %s\n\nStart the app after this, with the variables from \"reqtape env\".\n\n", "outbound", *c.outListen)
 	} else {
 		list := make([]*proc.Worker, *workers)
 		for i := range list {
@@ -319,12 +320,12 @@ func (k *kit) worker(ctx context.Context, r *recorder.Recorder, command, set []s
 }
 
 // upstream is the transport for real outbound calls. It honors proxy variables
-// of replay's own environment.
+// of reqtape's own environment.
 func upstream(roots *x509.CertPool, self string) (*http.Transport, error) {
 	for _, scheme := range []string{"http", "https"} {
 		u, err := http.ProxyFromEnvironment(&http.Request{URL: &url.URL{Scheme: scheme, Host: "example.com"}})
 		if err == nil && u != nil && u.Host == self {
-			return nil, errors.New("replay itself is running with the app's environment; unset HTTP_PROXY and HTTPS_PROXY")
+			return nil, errors.New("reqtape itself is running with the app's environment; unset HTTP_PROXY and HTTPS_PROXY")
 		}
 	}
 	t := &http.Transport{Proxy: http.ProxyFromEnvironment, ForceAttemptHTTP2: true, DisableCompression: true, IdleConnTimeout: 90 * time.Second}
@@ -350,7 +351,7 @@ func env(args []string) error {
 
 func list(args []string) error {
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
-	dir := fs.String("dir", ".replay", "recording directory")
+	dir := fs.String("dir", ".reqtape", "recording directory")
 	if _, err := parse(fs, args); err != nil {
 		return err
 	}
@@ -371,12 +372,13 @@ func run(args []string) (int, error) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	c := commonFlags(fs)
 	timeout := fs.Duration("timeout", 30*time.Second, "maximum time to wait")
+	c.freeze = freezeFlag(fs)
 	command, err := parse(fs, args)
 	if err != nil {
 		return 2, err
 	}
 	if fs.NArg() == 0 {
-		return 2, errors.New("recording ID required (see replay list)")
+		return 2, errors.New("recording ID required (see reqtape list)")
 	}
 	if given := commandArgs(fs.Args()[1:]); len(given) > 0 {
 		command = given
@@ -427,7 +429,11 @@ func play(ctx context.Context, c common, t *tape.Tape, command []string, stderr 
 			return nil, err
 		}
 		defer outl.Close()
-		ca, err := outbound.NewCA()
+		now := time.Now()
+		if *c.freeze {
+			now = t.Time
+		}
+		ca, err := outbound.NewCA(now)
 		if err != nil {
 			return nil, err
 		}
@@ -444,16 +450,27 @@ func play(ctx context.Context, c common, t *tape.Tape, command []string, stderr 
 		if err != nil {
 			return nil, err
 		}
-		env := append(append(vars, "REPLAY=1", "REPLAY_TIME="+t.Time.UTC().Format(time.RFC3339)), expand(*c.set, addrs)...)
+		env := append(append(vars, "REQTAPE=1", "REQTAPE_TIME="+t.Time.UTC().Format(time.RFC3339)), expand(*c.set, addrs)...)
+		if *c.freeze {
+			clock, err := appenv.Clock(t.Time)
+			if err != nil {
+				return nil, err
+			}
+			env = append(env, clock...)
+		}
 		app, err := proc.Start(ctx, *c.app, expand(command, addrs), env, nil, stderr)
 		if err != nil {
 			return nil, err
 		}
 		defer app.Stop()
 	} else if len(t.Calls) > 0 {
-		fmt.Fprintln(stderr, "warning: replay did not start the app, so its outbound calls may reach the real services")
+		fmt.Fprintln(stderr, "warning: reqtape did not start the app, so its outbound calls may reach the real services")
 	}
 	return p.Run(ctx, *c.app)
+}
+
+func freezeFlag(fs *flag.FlagSet) *bool {
+	return fs.Bool("freeze-clock", false, "start the app at the time of the recording; Linux only, needs libfaketime, no effect on Go programs")
 }
 
 func report(t *tape.Tape, r *player.Result) int {

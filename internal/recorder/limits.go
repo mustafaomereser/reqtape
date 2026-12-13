@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"replay/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
 // Limits keep a failure that repeats from filling the disk.

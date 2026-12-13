@@ -17,19 +17,19 @@
 </style>
 {{end}}
 
-{{define "list"}}{{template "head" "replay"}}
+{{define "list"}}{{template "head" "reqtape"}}
 <h1>Recordings</h1>
 {{if .}}<table>
 <tr><th>Time<th>Status<th>Request<th>Duration<th>ID
 {{range .}}<tr><td class="num">{{local .}}<td class="num{{if ge .Response.Status 500}} bad{{end}}">{{.Response.Status}}<td><a href="/{{.ID}}"><code>{{.Request.Method}} {{.Request.URI}}</code></a><td class="num">{{.DurationMS}} ms<td><code>{{.ID}}</code>
-{{end}}</table>{{else}}<p>Nothing has been recorded yet. Start the app with <code>replay record</code>.{{end}}
+{{end}}</table>{{else}}<p>Nothing has been recorded yet. Start the app with <code>reqtape record</code>.{{end}}
 {{end}}
 
 {{define "recording"}}{{template "head" .Request.URI}}
 <p><a href="/">All recordings</a>
 <h1>{{.Request.Method}} {{.Request.URI}}</h1>
 <p><span class="{{if ge .Response.Status 500}}bad{{end}}">Status {{.Response.Status}}</span> <span class="dim">· {{.DurationMS}} ms · {{local .}}{{if not .Masked}} · not masked{{end}}</span>
-<p><code>replay run {{.ID}}</code>
+<p><code>reqtape run {{.ID}}</code>
 {{with repeats .}}<h2>Repeated many times; could one query do?</h2>
 <table><tr><th>Times<th>In total<th>Query
 {{range .}}<tr><td class="num">{{.Count}}<td class="num">{{.Duration}}<td><code>{{.Text}}</code>

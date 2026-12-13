@@ -13,11 +13,11 @@ import (
 	"unicode"
 	"unicode/utf8"
 
-	"replay/internal/mongowire"
-	"replay/internal/pgwire"
-	"replay/internal/resp"
-	"replay/internal/tape"
-	"replay/internal/wire"
+	"github.com/mustafaomereser/reqtape/internal/mongowire"
+	"github.com/mustafaomereser/reqtape/internal/pgwire"
+	"github.com/mustafaomereser/reqtape/internal/resp"
+	"github.com/mustafaomereser/reqtape/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/wire"
 )
 
 // manyTimes is how often a read has to be repeated to be pointed out.

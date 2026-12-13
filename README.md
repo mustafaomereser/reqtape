@@ -1,33 +1,39 @@
-# replay
+# reqtape
 
 Record a failing request in production, then replay it on your machine **without the database or the APIs it talked to**. Fix the code, replay again, and see whether the same request now succeeds.
 
-replay works at the protocol level (HTTP, MySQL, PostgreSQL, Redis, MongoDB), so it does not care what language the app is written in. It is tested with PHP, Node.js, Python, Go, Java, C# and Ruby.
+reqtape works at the protocol level (HTTP, MySQL, PostgreSQL, Redis, MongoDB), so it does not care what language the app is written in. It is tested with PHP, Node.js, Python, Go, Java, C# and Ruby.
 
 If you cannot run anything on the server, as with most shared hosting, a Cloudflare Worker can [capture the failing requests](#sites-behind-cloudflare) instead.
 
 > **Early prototype. Not ready for production use**, see [Limitations](#limitations).
 
+## Installation
+
+Download a program from the [releases](https://github.com/mustafaomereser/reqtape/releases), or build it with Go 1.26:
+
+```sh
+go install github.com/mustafaomereser/reqtape@latest
+```
+
 ## Usage
 
 ```sh
-go build .
-
-# 1. Record. replay starts 4 copies of the app and keeps requests that end in a
+# 1. Record. reqtape starts 4 copies of the app and keeps requests that end in a
 #    5xx response. {app} and {mysql_port} become the addresses the app has to use;
 #    --set passes them in the variables your app reads.
-replay record --db 127.0.0.1:3306 --set DB_PORT={mysql_port} -- php -S {app} -t public
+reqtape record --db 127.0.0.1:3306 --set DB_PORT={mysql_port} -- php -S {app} -t public
 
 # 2. Send traffic to 127.0.0.1:8080, then look at what was recorded.
-replay list
+reqtape list
 
 # 3. Replay, with the same command.
-replay run --set DB_PORT={mysql_port} 8f3a12cd -- php -S {app} -t public
+reqtape run --set DB_PORT={mysql_port} 8f3a12cd -- php -S {app} -t public
 ```
 
-Each copy of the app handles one request at a time. That is how replay knows which query belongs to which request in any language, without plugins. Use `--workers` to change the number of copies.
+Each copy of the app handles one request at a time. That is how reqtape knows which query belongs to which request in any language, without plugins. Use `--workers` to change the number of copies.
 
-You can also start the app yourself: run `replay record` without a command, then start the app with the variables printed by `replay env` and MySQL at 127.0.0.1:3307. Requests are then handled one at a time.
+You can also start the app yourself: run `reqtape record` without a command, then start the app with the variables printed by `reqtape env` and MySQL at 127.0.0.1:3307. Requests are then handled one at a time.
 
 | Result | Exit code |
 |---|---|
@@ -38,7 +44,7 @@ You can also start the app yourself: run `replay record` without a command, then
 
 ### Settings file
 
-Put the flags and the command in `replay.json`, and the commands get short: `replay record`, `replay run 8f3a12cd`.
+Put the flags and the command in `reqtape.json`, and the commands get short: `reqtape record`, `reqtape run 8f3a12cd`.
 
 ```json
 {
@@ -52,27 +58,27 @@ Any flag of `record`, `run`, `test`, `reproduce`, `show` and `ui` can be used as
 
 ### Looking into a recording
 
-`replay show 8f3a12cd` lists every query and call of the request with its parameters, duration and error. It also points out queries that ran many times in a loop. `replay ui` shows the same in the browser, at http://127.0.0.1:7357.
+`reqtape show 8f3a12cd` lists every query and call of the request with its parameters, duration and error. It also points out queries that ran many times in a loop. `reqtape ui` shows the same in the browser, at http://127.0.0.1:7357.
 
 ### Tests
 
 Turn a recording into a test, so that the failure does not come back:
 
 ```sh
-replay keep --expect 200 8f3a12cd   # copies it to replay-tests
-replay test                         # starts the app and replays every test, without a database
+reqtape keep --expect 200 8f3a12cd   # copies it to reqtape-tests
+reqtape test                         # starts the app and replays every test, without a database
 ```
 
-`replay test` exits with 1 if a request fails again, so it can run in CI next to your other tests. Masking is a best effort: look through a recording before you commit it.
+`reqtape test` exits with 1 if a request fails again, so it can run in CI next to your other tests. Masking is a best effort: look through a recording before you commit it.
 
-A test that depends on the date can use `REPLAY_TIME`, which replay sets to the time of the recording. replay does not change the clock itself.
+For failures that depend on the date, `--freeze-clock` starts the app at the time of the recording (`run` and `test`). It works on Linux with the package `faketime`, and not for Go programs. Elsewhere the app can read that time from `REQTAPE_TIME`.
 
 ### In production
 
 - `--per-failure 10`: the same failure (method, path without IDs, status) is recorded at most 10 times an hour.
 - `--max-recordings 1000`: older recordings are deleted.
-- `--notify URL`: posts `{"text": "500 GET /order (replay run 8f3a12cd)"}` for each recording, which Slack and similar services understand. The query string is left out.
-- `replay rm --older-than 168h` deletes old recordings.
+- `--notify URL`: posts `{"text": "500 GET /order (reqtape run 8f3a12cd)"}` for each recording, which Slack and similar services understand. The query string is left out.
+- `reqtape rm --older-than 168h` deletes old recordings.
 
 ### Databases
 
@@ -83,34 +89,34 @@ A test that depends on the date can use `REPLAY_TIME`, which replay sets to the 
 | Redis | `--redis 127.0.0.1:6379` | `{redis}`, `{redis_port}` | `--redis-listen` |
 | MongoDB | `--mongo 127.0.0.1:27017` | `{mongo}`, `{mongo_port}` | `--mongo-listen` |
 
-The first address is the real server. Write it as `tls://HOST:PORT` to encrypt the connection; `--upstream-ca` adds a CA of your own, and `tls+insecure://` accepts any certificate. The app's own connection to replay is local and has to be unencrypted.
+The first address is the real server. Write it as `tls://HOST:PORT` to encrypt the connection; `--upstream-ca` adds a CA of your own, and `tls+insecure://` accepts any certificate. The app's own connection to reqtape is local and has to be unencrypted.
 
-For MongoDB, use a connection string with `{mongo}` as the only host. Passwords work while recording, but replay cannot check them later: give `run` a connection string without user and password, e.g. `--set MONGO_URL=mongodb://{mongo}/`.
+For MongoDB, use a connection string with `{mongo}` as the only host. Passwords work while recording, but reqtape cannot check them later: give `run` a connection string without user and password, e.g. `--set MONGO_URL=mongodb://{mongo}/`.
 
 ### Read-only
 
-`replay record --read-only` lets you run a local copy of the app against real data without changing it. Reads are passed on. Simple writes are answered as if they had succeeded, but are not executed. Everything else that could change data is refused, and so are outbound calls other than GET. MySQL and PostgreSQL are also told to refuse writes themselves. Mail sent over SMTP and anything else that does not go through replay is **not** stopped.
+`reqtape record --read-only` lets you run a local copy of the app against real data without changing it. Reads are passed on. Simple writes are answered as if they had succeeded, but are not executed. Everything else that could change data is refused, and so are outbound calls other than GET. MySQL and PostgreSQL are also told to refuse writes themselves. Mail sent over SMTP and anything else that does not go through reqtape is **not** stopped.
 
 ## Sites behind Cloudflare
 
-When replay cannot run where the app runs, a Worker in your Cloudflare account keeps the failing requests, and your computer does the rest. Nothing is installed on the server.
+When reqtape cannot run where the app runs, a Worker in your Cloudflare account keeps the failing requests, and your computer does the rest. Nothing is installed on the server.
 
 ```sh
 # 1. Create the Worker and deploy it to your account.
-replay cloudflare init --route "example.com/*"
-cd replay-worker && npx wrangler deploy && cd ..
+reqtape cloudflare init --route "example.com/*"
+cd reqtape-worker && npx wrangler deploy && cd ..
 
 # 2. Download what failed.
-replay fetch
+reqtape fetch
 
 # 3. Run one of them locally, against the real database, read-only.
-replay reproduce --db tls://db.example.com:3306 --set DB_PORT={mysql_port} 20261212-194049-8508df66 -- php -S {app} -t public
+reqtape reproduce --db tls://db.example.com:3306 --set DB_PORT={mysql_port} 20261212-194049-8508df66 -- php -S {app} -t public
 
 # 4. That made a complete recording. From here on, the database is not needed.
-replay run --set DB_PORT={mysql_port} 8f3a12cd -- php -S {app} -t public
+reqtape run --set DB_PORT={mysql_port} 8f3a12cd -- php -S {app} -t public
 ```
 
-The Worker passes every request on unchanged. When the answer is a server error, it encrypts the request with your public key and stores it in Workers KV for 7 days (`--keep-days`). Only `.replay/cloudflare.json` on your computer can decrypt it; Cloudflare stores neither that key nor the token for downloading.
+The Worker passes every request on unchanged. When the answer is a server error, it encrypts the request with your public key and stores it in Workers KV for 7 days (`--keep-days`). Only `.reqtape/cloudflare.json` on your computer can decrypt it; Cloudflare stores neither that key nor the token for downloading.
 
 Step 3 needs a way to the database: an SSH tunnel (`ssh -L 3306:127.0.0.1:3306 user@host`) or the remote access that many hosting panels offer.
 
@@ -127,12 +133,12 @@ Things to know:
 
 | Traffic | Recording | Replay |
 |---|---|---|
-| Incoming request | reverse proxy in front of the app | sent again by replay |
+| Incoming request | reverse proxy in front of the app | sent again by reqtape |
 | Databases | proxy in front of the database | fake server that answers from the recording |
 | Other TCP services | proxy per service, see below | fake service that answers from the recording |
 | Outbound HTTP(S) | proxy set through environment variables | same proxy, answering from the recording |
 
-To read HTTPS calls, replay creates a certificate authority when it starts. Its key is never written to disk. It is trusted only by apps started with the variables from `replay env`. Restart the app whenever you restart the recorder.
+To read HTTPS calls, reqtape creates a certificate authority when it starts. Its key is never written to disk. It is trusted only by apps started with the variables from `reqtape env`. Restart the app whenever you restart the recorder.
 
 ### Other services
 
@@ -162,13 +168,13 @@ Masking is a best effort, so **treat recordings as confidential anyway**. Plain 
 - Copies of the app do not share memory. In-process caches and WebSocket rooms behave as they do behind a load balancer.
 - An app that calls its own public address during a request needs a free worker for it, and deadlocks when there is none.
 - Headers of outbound requests are not stored.
-- The app must connect to replay without encryption, so clients that insist on TLS (`sslmode=require`) are not supported. Some MySQL clients refuse to log in to MySQL 8 that way unless told to fetch the server's key: set `allowPublicKeyRetrieval` (Node.js, Java, C#). Ruby's mysql2 0.5.5 cannot. Npgsql (C#) cannot log in with a SCRAM password when the server is reached with `tls://`.
+- The app must connect to reqtape without encryption, so clients that insist on TLS (`sslmode=require`) are not supported. Some MySQL clients refuse to log in to MySQL 8 that way unless told to fetch the server's key: set `allowPublicKeyRetrieval` (Node.js, Java, C#). Ruby's mysql2 0.5.5 cannot. Npgsql (C#) cannot log in with a SCRAM password when the server is reached with `tls://`.
 - PostgreSQL replication is not supported.
 - PostgreSQL does not say which column a result came from, only its name in the result. `--mask` therefore takes `column`, not `table.column`, and a renamed column (`SELECT password AS p`) is only masked if its new name or its content gives it away. Results of `COPY ... TO STDOUT` cannot be masked, so such requests are only recorded with `--no-mask`. The data of `COPY ... FROM STDIN` is neither stored nor compared.
 - Redis Cluster and Sentinel are not supported, and messages from subscriptions are not recorded. In the results of a Redis transaction, personal data is only masked if its content gives it away.
 - MongoDB: only one server is used, with neither failover nor reads from secondaries. Change streams are not supported.
 - Local files, such as PHP session files, the clock and random values are not recorded.
-- Outbound calls are only captured if the HTTP client honors proxy variables. PHP streams (`file_get_contents`) do not. For Java, replay sets `JAVA_TOOL_OPTIONS`, which covers `java.net.http` and `HttpURLConnection`. Node.js needs a version that supports `NODE_USE_ENV_PROXY`. Go and .NET on Windows do not trust the generated certificate, and Go never proxies calls to localhost.
+- Outbound calls are only captured if the HTTP client honors proxy variables. PHP streams (`file_get_contents`) do not. For Java, reqtape sets `JAVA_TOOL_OPTIONS`, which covers `java.net.http` and `HttpURLConnection`. Node.js needs a version that supports `NODE_USE_ENV_PROXY`. Go and .NET on Windows do not trust the generated certificate, and Go never proxies calls to localhost.
 - **Anything else the app sends during a replay is real.** That includes SMTP, raw sockets and the uncaptured clients above. For PHP, `mail()` and URL streams are disabled.
 - `LOAD DATA LOCAL` and WebSockets are not supported.
 
@@ -180,7 +186,7 @@ Masking is a best effort, so **treat recordings as confidential anyway**. Plain 
 (cd e2e/app/java && mvn dependency:copy-dependencies -DoutputDirectory=lib)
 (cd e2e/app/csharp && dotnet build -o out)
 pip install -r e2e/app/python/requirements.txt
-REPLAY_MYSQL_BIN=/path/to/mysql/bin REPLAY_POSTGRES_BIN=/path/to/postgresql/bin go test ./...
+REQTAPE_MYSQL_BIN=/path/to/mysql/bin REQTAPE_POSTGRES_BIN=/path/to/postgresql/bin go test ./...
 ```
 
 The tests start MariaDB, PostgreSQL and Redis themselves, in a temporary directory. MySQL 8 and MongoDB have to be running; see [the workflow](.github/workflows/test.yml) for how, and for all variables. Whatever is not installed or configured is skipped.

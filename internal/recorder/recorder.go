@@ -16,10 +16,10 @@ import (
 	"sync"
 	"time"
 
-	"replay/internal/pgwire"
-	"replay/internal/resp"
-	"replay/internal/tape"
-	"replay/internal/wire"
+	"github.com/mustafaomereser/reqtape/internal/pgwire"
+	"github.com/mustafaomereser/reqtape/internal/resp"
+	"github.com/mustafaomereser/reqtape/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/wire"
 )
 
 const (
@@ -88,7 +88,7 @@ func (r *Recorder) Handler(app *url.URL) http.Handler {
 		}}
 		body, err := io.ReadAll(io.LimitReader(req.Body, maxRequestBody+1))
 		if err != nil {
-			http.Error(w, "replay: cannot read request body", http.StatusBadRequest)
+			http.Error(w, "reqtape: cannot read request body", http.StatusBadRequest)
 			return
 		}
 		if len(body) > maxRequestBody {
@@ -108,7 +108,7 @@ func (r *Recorder) Handler(app *url.URL) http.Handler {
 			Rewrite: func(p *httputil.ProxyRequest) {
 				p.SetURL(app)
 				p.Out.Host = p.In.Host
-				// What a web server in front of replay says must reach the app.
+				// What a web server in front of reqtape says must reach the app.
 				p.Out.Header["X-Forwarded-For"] = p.In.Header["X-Forwarded-For"]
 				p.SetXForwarded()
 				for _, name := range []string{"Forwarded", "X-Forwarded-Host", "X-Forwarded-Proto"} {

@@ -46,6 +46,9 @@ switch (parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH)) {
         foreach (range(1, 6) as $id) $q->execute([$id]);
         http_response_code(500);
         break;
+    case '/leap': // works on one day only
+        http_response_code(date('m-d') === '02-29' ? 200 : 500);
+        break;
     case '/doc':
         $manager = new MongoDB\Driver\Manager(getenv('MONGO'));
         $now = new MongoDB\BSON\UTCDateTime();

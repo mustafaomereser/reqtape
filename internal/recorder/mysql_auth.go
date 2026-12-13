@@ -12,7 +12,7 @@ import (
 	"net"
 	"sync"
 
-	"replay/internal/wire"
+	"github.com/mustafaomereser/reqtape/internal/wire"
 )
 
 // mysqlSide is one end of a login. Both ends count their packets separately,

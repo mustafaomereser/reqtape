@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"strings"
 
-	"replay/internal/quote"
+	"github.com/mustafaomereser/reqtape/internal/quote"
 )
 
 // Op is the operation of recorded Redis commands.

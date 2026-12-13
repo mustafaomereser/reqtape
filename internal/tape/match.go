@@ -6,10 +6,10 @@ import (
 	"strings"
 	"sync"
 
-	"replay/internal/mongowire"
-	"replay/internal/pgwire"
-	"replay/internal/resp"
-	"replay/internal/wire"
+	"github.com/mustafaomereser/reqtape/internal/mongowire"
+	"github.com/mustafaomereser/reqtape/internal/pgwire"
+	"github.com/mustafaomereser/reqtape/internal/resp"
+	"github.com/mustafaomereser/reqtape/internal/wire"
 )
 
 type Kind int

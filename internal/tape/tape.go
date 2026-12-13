@@ -26,7 +26,7 @@ type Tape struct {
 	DurationMS    int64     `json:"duration_ms"`
 	ServerVersion string    `json:"server_version"`
 	Masked        bool      `json:"masked"`
-	// Expect is the status that "replay test" wants; 0 means anything but an error.
+	// Expect is the status that "reqtape test" wants; 0 means anything but an error.
 	Expect   int      `json:"expect,omitempty"`
 	Request  Request  `json:"request"`
 	Response Response `json:"response"`

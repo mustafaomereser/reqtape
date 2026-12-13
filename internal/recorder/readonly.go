@@ -9,17 +9,17 @@ import (
 	"regexp"
 	"strings"
 
-	"replay/internal/mongowire"
-	"replay/internal/resp"
-	"replay/internal/tape"
-	"replay/internal/wire"
+	"github.com/mustafaomereser/reqtape/internal/mongowire"
+	"github.com/mustafaomereser/reqtape/internal/resp"
+	"github.com/mustafaomereser/reqtape/internal/tape"
+	"github.com/mustafaomereser/reqtape/internal/wire"
 )
 
 // With Recorder.ReadOnly nothing the app does may change real data. Plain writes
 // are answered as if they had succeeded and marked as assumed. Everything else is
 // refused, by the database itself where it has a read-only mode.
 
-var errReadOnly = errors.New("replay: not possible while recording read-only")
+var errReadOnly = errors.New("reqtape: not possible while recording read-only")
 
 var (
 	// Asking for a writable transaction gets a read-only one.
