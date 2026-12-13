@@ -4,6 +4,8 @@ Record a failing request in production, then replay it on your machine **without
 
 reqtape works at the protocol level (HTTP, MySQL, PostgreSQL, Redis, MongoDB), so it does not care what language the app is written in. It is tested with PHP, Node.js, Python, Go, Java, C# and Ruby.
 
+![Recording a failing request, replaying it without the database, and fixing it](docs/demo.gif)
+
 If you cannot run anything on the server, as with most shared hosting, a Cloudflare Worker can [capture the failing requests](#sites-behind-cloudflare) instead.
 
 > **Early prototype. Not ready for production use**, see [Limitations](#limitations).
@@ -169,7 +171,7 @@ reqtape record --keep '*-session,XSRF-TOKEN' ...     # Laravel
 
 ## Limitations
 
-- On Linux and macOS, killing the recorder with `kill -9` leaves the copies of the app running. Ctrl+C and `kill` stop them.
+- On macOS, killing the recorder with `kill -9` leaves the copies of the app running. Ctrl+C and `kill` stop them. On Linux, `kill -9` ends the copies too, but not processes they started.
 - Copies of the app do not share memory. In-process caches and WebSocket rooms behave as they do behind a load balancer.
 - An app that calls its own public address during a request needs a free worker for it, and deadlocks when there is none.
 - Headers of outbound requests are not stored.
@@ -181,7 +183,8 @@ reqtape record --keep '*-session,XSRF-TOKEN' ...     # Laravel
 - Local files, such as PHP session files, the clock and random values are not recorded.
 - Outbound calls are only captured if the HTTP client honors proxy variables. PHP streams (`file_get_contents`) do not. Guzzle, and so Laravel's `Http`, ignores them for `http://` URLs unless PHP runs on the command line, so a replay calls such a service for real. For `https://`, reqtape passes them to Guzzle under `php -S`, except with a router script on PHP 8.3 and older (`php artisan serve` uses one); start such apps with `php -S {app} -t public` instead. For Java, reqtape sets `JAVA_TOOL_OPTIONS`, which covers `java.net.http` and `HttpURLConnection`. Node.js needs a version that supports `NODE_USE_ENV_PROXY`. Go and .NET on Windows do not trust the generated certificate, and Go never proxies calls to localhost.
 - **Anything else the app sends during a replay is real.** That includes SMTP, raw sockets and the uncaptured clients above. For PHP, `mail()` and URL streams are disabled.
-- `LOAD DATA LOCAL` and WebSockets are not supported.
+- `LOAD DATA LOCAL` and WebSockets are not supported. Outbound calls over HTTP/2 only, such as gRPC, are not captured.
+- Only responses with a 5xx status are recorded. PHP answers a fatal error with 200 while `display_errors` is on, as it often is in development.
 
 ## Tests
 
