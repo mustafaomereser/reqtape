@@ -57,6 +57,7 @@ async function start() {
     try {
       const url = new URL(req.url, 'http://x');
       const { pathname, searchParams: q } = url;
+      if (pathname === '/crash') process.exit(1);
       res.end(JSON.stringify(pathname === '/pay' ? await pay() : pathname === '/store' ? await store(q.get('key')) : pathname === '/doc' ? await doc(q.get('id')) : await order(q.get('id'))));
     } catch (e) {
       console.error(e.message, e.cause ?? '');

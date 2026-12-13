@@ -35,6 +35,9 @@ func MapResponse(op byte, packets [][]byte, cell func(Column, []byte) []byte, me
 		}
 		return out, nil
 	}
+	if slices.ContainsFunc(packets, func(b []byte) bool { return len(b) == 0 }) {
+		return nil, errValues
+	}
 	for i := 0; i < len(packets); {
 		switch packets[i][0] {
 		case 0xff:

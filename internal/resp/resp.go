@@ -133,7 +133,12 @@ func Name(args [][]byte) string {
 // are left out.
 func Format(args [][]byte) []byte {
 	name := Name(args)
-	out := []byte(name)
+	out := bytes.Map(func(r rune) rune {
+		if r <= ' ' || r == '"' || r >= 0x7f {
+			return '?' // not a command; would be mistaken for a value
+		}
+		return r
+	}, []byte(name))
 	if name == "AUTH" {
 		return out
 	}
@@ -189,7 +194,7 @@ func Shape(b []byte) []byte {
 	if name == "EVAL" || name == "EVALSHA" || name == "FCALL" {
 		if len(parts) >= 2 {
 			keys, _ := strconv.Atoi(string(parts[1]))
-			n = 2 + max(0, keys)
+			n = 2 + min(max(0, keys), len(parts)) // the number comes from the app
 		}
 	}
 	out := []byte(name)

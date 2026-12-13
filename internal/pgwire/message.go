@@ -143,6 +143,9 @@ func (r *reader) int32() int {
 }
 
 func (r *reader) string() string {
+	if r.bad {
+		return ""
+	}
 	for i, c := range r.b {
 		if c == 0 {
 			return string(r.bytes(i + 1)[:i])

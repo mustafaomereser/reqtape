@@ -93,7 +93,12 @@ func (f recordSettings) kit(c common, envDir string, readOnly bool) (*kit, error
 		r := &recorder.Recorder{Dir: *c.dir, DB: servers[0], Postgres: servers[1], Redis: servers[2], Mongo: servers[3],
 			ReadOnly: readOnly, Services: slices.Sorted(maps.Keys(k.others))}
 		if !*f.noMask {
-			r.Mask = func(t *tape.Tape) (*tape.Tape, error) {
+			r.Mask = func(t *tape.Tape) (masked *tape.Tape, err error) {
+				defer func() { // a recording is worth less than the site
+					if p := recover(); p != nil {
+						masked, err = nil, fmt.Errorf("masking failed: %v", p)
+					}
+				}()
 				return mask.Tape(t, commaList(*f.mask), commaList(*f.keep))
 			}
 		}
