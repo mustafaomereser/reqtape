@@ -1,5 +1,7 @@
 # reqtape
 
+[![Go Reference](https://pkg.go.dev/badge/github.com/mustafaomereser/reqtape.svg)](https://pkg.go.dev/github.com/mustafaomereser/reqtape) [![test](https://github.com/mustafaomereser/reqtape/actions/workflows/test.yml/badge.svg)](https://github.com/mustafaomereser/reqtape/actions/workflows/test.yml) [![Release](https://img.shields.io/github/v/release/mustafaomereser/reqtape)](https://github.com/mustafaomereser/reqtape/releases)
+
 Record a failing request in production, then replay it on your machine **without the database or the APIs it talked to**. Fix the code, replay again, and see whether the same request now succeeds.
 
 reqtape works at the protocol level (HTTP, MySQL, PostgreSQL, Redis, MongoDB), so it does not care what language the app is written in. It is tested with PHP, Node.js, Python, Go, Java, C# and Ruby.

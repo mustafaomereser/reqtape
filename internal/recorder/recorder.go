@@ -14,6 +14,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -200,7 +201,8 @@ func (r *Recorder) finish(body *bodyHead) {
 		log.Printf("cannot save recording: %v", err)
 		return
 	}
-	log.Printf("recorded: %s  %d  %s %s  (%d database events, %d outbound calls, %d other exchanges)", t.ID, t.Response.Status, t.Request.Method, t.Request.URI, len(t.Events), len(t.Calls), len(t.Exchanges))
+	log.Printf("recorded: %s  %d  %s %s  (%s, %s, %s)", t.ID, t.Response.Status, t.Request.Method, t.Request.URI,
+		count(len(t.Events), "database event"), count(len(t.Calls), "outbound call"), count(len(t.Exchanges), "other exchange"))
 	r.Limits.trim(r.Dir)
 	if r.Saved != nil {
 		r.Saved(t)
@@ -464,4 +466,12 @@ func (r *Recorder) proxyDB(client net.Conn) error {
 
 func isUpgrade(r *http.Request) bool {
 	return r.Header.Get("Upgrade") != "" && strings.Contains(strings.ToLower(r.Header.Get("Connection")), "upgrade")
+}
+
+// count writes n with the noun, in the plural unless n is 1.
+func count(n int, noun string) string {
+	if n != 1 {
+		noun += "s"
+	}
+	return strconv.Itoa(n) + " " + noun
 }
