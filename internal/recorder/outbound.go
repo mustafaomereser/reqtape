@@ -6,6 +6,7 @@ import (
 	"log"
 	"maps"
 	"net/http"
+	"time"
 
 	"replay/internal/outbound"
 	"replay/internal/tape"
@@ -87,6 +88,7 @@ type callRecord struct {
 	r    *Recorder
 	in   *capture // nil for calls made outside any request
 	call *tape.Call
+	at   time.Time
 }
 
 // startCall puts the call on the tape immediately, so that one the app gives up
@@ -99,7 +101,7 @@ func (r *Recorder) startCall(c *tape.Call) *callRecord {
 		r.current.tape.Calls = append(r.current.tape.Calls, c)
 		r.current.grow(len(c.RequestBody))
 	}
-	return &callRecord{r: r, in: r.current, call: c}
+	return &callRecord{r: r, in: r.current, call: c, at: time.Now()}
 }
 
 func (c *callRecord) update(f func(*tape.Call)) {
@@ -117,6 +119,7 @@ func (c *callRecord) update(f func(*tape.Call)) {
 		return
 	}
 	f(c.call)
+	c.call.Timing = c.in.tape.Since(c.at)
 	c.in.grow(len(c.call.Body) - before)
 }
 

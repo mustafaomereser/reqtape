@@ -224,6 +224,9 @@ func MongoTarget(q []byte) string {
 	return string(m[1]) + " " + string(m[2])
 }
 
+// Shape identifies commands that differ only in their values.
+func (e *Event) Shape() string { return string(e.Op) + string(shapeOf(e.Op)(e.Query)) }
+
 // shapeOf returns the function that removes the values from a write.
 func shapeOf(op byte) func([]byte) []byte {
 	switch {

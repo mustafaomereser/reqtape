@@ -40,6 +40,8 @@ type Recorder struct {
 	Services []string // names passed to ServeTCP
 	// ReadOnly keeps the app from changing anything in the databases or elsewhere.
 	ReadOnly bool
+	// Limits may be shared by several recorders; nil keeps everything.
+	Limits *Limits
 	// Saved, if set, is called with each recording that was written to disk.
 	Saved func(*tape.Tape)
 	// Mask turns a recording into what may be written to disk; nil keeps it as it is.
@@ -162,6 +164,9 @@ func (r *Recorder) finish(body *bodyHead) {
 		log.Printf("not recorded: %s %s (%s)", t.Request.Method, t.Request.URI, c.rejected)
 		return
 	}
+	if !r.KeepAll && !r.Limits.allow(t) {
+		return
+	}
 	if r.Mask != nil {
 		masked, err := r.Mask(t)
 		if err != nil {
@@ -175,6 +180,7 @@ func (r *Recorder) finish(body *bodyHead) {
 		return
 	}
 	log.Printf("recorded: %s  %d  %s %s  (%d database events, %d outbound calls, %d other exchanges)", t.ID, t.Response.Status, t.Request.Method, t.Request.URI, len(t.Events), len(t.Calls), len(t.Exchanges))
+	r.Limits.trim(r.Dir)
 	if r.Saved != nil {
 		r.Saved(t)
 	}
@@ -188,12 +194,18 @@ func (r *Recorder) reject(why string) {
 	}
 }
 
+// moment is when a command started.
+type moment struct {
+	*capture // nil outside any request
+	at       time.Time
+}
+
 // begin returns the active request when a command starts, so that a late
 // response is never attributed to the next request.
-func (r *Recorder) begin() *capture {
+func (r *Recorder) begin() moment {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.current
+	return moment{r.current, time.Now()}
 }
 
 // isPrepare reports commands that a connection needs once, however long it is used.
@@ -214,7 +226,11 @@ func asksAboutServer(e *tape.Event) bool {
 }
 
 // add records e. earlier is the event that prepared its statement, if any.
-func (r *Recorder) add(c *capture, earlier, e *tape.Event, size int) {
+func (r *Recorder) add(m moment, earlier, e *tape.Event, size int) {
+	c := m.capture
+	if c != nil {
+		e.Timing = c.tape.Since(m.at)
+	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	if c != nil && size <= maxBackgroundSize && (isPrepare(e) && !bytes.ContainsRune(e.Query, '\'') || asksAboutServer(e)) {

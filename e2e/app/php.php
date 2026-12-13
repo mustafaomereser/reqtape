@@ -41,6 +41,11 @@ switch (parse_url($_SERVER['REQUEST_URI'], PHP_URL_PATH)) {
         do { foreach ($db->store_result() as $row) $n += strlen(json_encode($row)); } while ($db->more_results() && $db->next_result());
         echo $n;
         break;
+    case '/each': // asks for every order on its own
+        $q = db()->prepare('SELECT note FROM orders WHERE id = ?');
+        foreach (range(1, 6) as $id) $q->execute([$id]);
+        http_response_code(500);
+        break;
     case '/doc':
         $manager = new MongoDB\Driver\Manager(getenv('MONGO'));
         $now = new MongoDB\BSON\UTCDateTime();

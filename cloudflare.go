@@ -52,7 +52,9 @@ func cloudflare(args []string) error {
 func fetch(args []string) error {
 	fs := flag.NewFlagSet("fetch", flag.ExitOnError)
 	dir := fs.String("dir", ".replay", "recording directory")
-	fs.Parse(args)
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	n, err := edge.Fetch(ctx, *dir)
@@ -80,8 +82,14 @@ func reproduce(args []string) (int, error) {
 	rf := recordFlags(fs)
 	writes := fs.Bool("allow-writes", false, "let the app change real data")
 	timeout := fs.Duration("timeout", time.Minute, "maximum time to wait")
-	fs.Parse(args)
-	if fs.NArg() < 2 {
+	command, err := parse(fs, args)
+	if err != nil {
+		return 2, err
+	}
+	if fs.NArg() > 1 {
+		command = commandArgs(fs.Args()[1:])
+	}
+	if fs.NArg() == 0 || len(command) == 0 {
 		return 2, errors.New("a capture ID (see replay fetch) and a command that starts the app are required")
 	}
 	capture, err := edge.Load(*c.dir, fs.Arg(0))
@@ -105,7 +113,7 @@ func reproduce(args []string) (int, error) {
 	r.KeepAll = true
 	var saved *tape.Tape
 	r.Saved = func(t *tape.Tape) { saved = t }
-	w, err := k.worker(ctx, r, commandArgs(fs.Args()[1:]), *c.set)
+	w, err := k.worker(ctx, r, command, *c.set)
 	if err != nil {
 		return 2, err
 	}

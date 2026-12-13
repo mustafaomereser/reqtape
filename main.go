@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"maps"
 	"net"
 	"net/http"
@@ -33,7 +34,14 @@ const usage = `Usage:
   replay record [flags] [-- cmd]         record requests; cmd starts the app
   replay env    [flags]                  print the environment the recorded app needs
   replay list   [--dir .replay]          list recordings
+  replay show   <id>                     show what happened during a recording
+  replay ui                              the same in the browser
   replay run    [flags] <id> [-- cmd]    replay a recording; cmd starts the app
+  replay keep   [--expect 200] <id>      turn a recording into a test in replay-tests
+  replay test   [flags] [-- cmd]         replay all tests
+  replay rm     <id>...                  delete recordings
+  replay rm     --older-than 168h        delete old recordings
+  replay version
 
 For sites behind Cloudflare whose hosting cannot run replay:
   replay cloudflare init --route "example.com/*"   create a Worker that captures failing requests
@@ -44,6 +52,9 @@ For sites behind Cloudflare whose hosting cannot run replay:
 In cmd and --set, {app}, {app_port}, {mysql} and {mysql_port} are replaced with
 the addresses the app has to use. --pg adds {postgres} and {postgres_port},
 --redis and --mongo work the same way, and --tcp NAME=... adds {NAME} and {NAME_port}.
+
+Flags and cmd can also come from replay.json in the current directory:
+  {"cmd": ["php", "-S", "{app}"], "set": ["DB_PORT={mysql_port}"], "db": "127.0.0.1:3306"}
 
 Run "replay <command> -h" for flags.
 
@@ -68,6 +79,18 @@ func main() {
 		err = list(os.Args[2:])
 	case "run":
 		code, err = run(os.Args[2:])
+	case "show":
+		err = show(os.Args[2:])
+	case "ui":
+		err = ui(os.Args[2:])
+	case "keep":
+		err = keep(os.Args[2:])
+	case "test":
+		code, err = test(os.Args[2:])
+	case "rm":
+		err = remove(os.Args[2:])
+	case "version":
+		fmt.Println(version)
 	case "cloudflare":
 		err = cloudflare(os.Args[2:])
 	case "fetch":
@@ -170,8 +193,16 @@ func record(args []string) error {
 	all := fs.Bool("all", false, "keep every request, not only 5xx responses")
 	readOnly := fs.Bool("read-only", false, "do not let the app change anything in the databases or through outbound calls")
 	workers := fs.Int("workers", 4, "copies of the app to run, each handling one request at a time; needs cmd")
-	fs.Parse(args)
-	command := commandArgs(fs.Args())
+	perFailure := fs.Int("per-failure", 10, "recordings per hour of the same failure, judged by method, path and status; 0 for no limit")
+	maxRecordings := fs.Int("max-recordings", 1000, "delete the oldest recordings beyond this number; 0 for no limit")
+	notify := fs.String("notify", "", "webhook that gets a JSON message {\"text\": ...} for every recording, e.g. of Slack")
+	command, err := parse(fs, args)
+	if err != nil {
+		return err
+	}
+	if given := commandArgs(fs.Args()); len(given) > 0 {
+		command = given
+	}
 	if *workers < 1 {
 		return errors.New("--workers must be at least 1")
 	}
@@ -188,9 +219,13 @@ func record(args []string) error {
 	if err != nil {
 		return err
 	}
+	limits := &recorder.Limits{PerFailure: *perFailure, Total: *maxRecordings}
 	newRecorder := func() *recorder.Recorder {
 		r := k.recorder()
-		r.KeepAll = *all
+		r.KeepAll, r.Limits = *all, limits
+		if *notify != "" {
+			r.Saved = func(t *tape.Tape) { go sendNotice(*notify, t) }
+		}
 		return r
 	}
 	l, err := net.Listen("tcp", *listen)
@@ -302,7 +337,9 @@ func upstream(roots *x509.CertPool, self string) (*http.Transport, error) {
 func env(args []string) error {
 	fs := flag.NewFlagSet("env", flag.ExitOnError)
 	c := commonFlags(fs)
-	fs.Parse(args)
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
 	vars, err := appenv.Vars(*c.dir, *c.outListen)
 	if err != nil {
 		return err
@@ -314,7 +351,9 @@ func env(args []string) error {
 func list(args []string) error {
 	fs := flag.NewFlagSet("list", flag.ExitOnError)
 	dir := fs.String("dir", ".replay", "recording directory")
-	fs.Parse(args)
+	if _, err := parse(fs, args); err != nil {
+		return err
+	}
 	tapes, err := tape.List(*dir)
 	if err != nil {
 		return err
@@ -332,24 +371,42 @@ func run(args []string) (int, error) {
 	fs := flag.NewFlagSet("run", flag.ExitOnError)
 	c := commonFlags(fs)
 	timeout := fs.Duration("timeout", 30*time.Second, "maximum time to wait")
-	fs.Parse(args)
+	command, err := parse(fs, args)
+	if err != nil {
+		return 2, err
+	}
 	if fs.NArg() == 0 {
 		return 2, errors.New("recording ID required (see replay list)")
 	}
-
+	if given := commandArgs(fs.Args()[1:]); len(given) > 0 {
+		command = given
+	}
 	t, err := tape.Load(*c.dir, fs.Arg(0))
 	if err != nil {
 		return 2, err
 	}
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	ctx, cancel := context.WithTimeout(ctx, *timeout)
+	defer cancel()
+	res, err := play(ctx, c, t, command, os.Stderr)
+	if err != nil {
+		return 2, err
+	}
+	return report(t, res), nil
+}
+
+// play sends the recorded request to the app, which it starts if there is a command.
+func play(ctx context.Context, c common, t *tape.Tape, command []string, stderr io.Writer) (*player.Result, error) {
 	p := player.New(t)
 	addrs := map[string]string{"app": *c.app}
 	for _, name := range t.Databases {
 		if c.listen[name] == nil {
-			return 2, fmt.Errorf("the recording uses an unknown database: %s", name)
+			return nil, fmt.Errorf("the recording uses an unknown database: %s", name)
 		}
 		l, err := net.Listen("tcp", *c.listen[name])
 		if err != nil {
-			return 2, err
+			return nil, err
 		}
 		defer l.Close()
 		addrs[name] = l.Addr().String()
@@ -358,52 +415,45 @@ func run(args []string) (int, error) {
 	for _, name := range t.Services {
 		l, err := net.Listen("tcp", "127.0.0.1:0")
 		if err != nil {
-			return 2, err
+			return nil, err
 		}
 		defer l.Close()
 		addrs[name] = l.Addr().String()
 		go p.ServeTCP(l, name)
 	}
-	command := expand(commandArgs(fs.Args()[1:]), addrs)
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
-	ctx, cancel := context.WithTimeout(ctx, *timeout)
-	defer cancel()
 	if len(command) > 0 {
 		outl, err := net.Listen("tcp", *c.outListen)
 		if err != nil {
-			return 2, err
+			return nil, err
 		}
 		defer outl.Close()
 		ca, err := outbound.NewCA()
 		if err != nil {
-			return 2, err
+			return nil, err
 		}
 		go (&outbound.Proxy{CA: ca, Handler: p.Outbound()}).Serve(outl)
+		if err := tape.Init(*c.dir); err != nil {
+			return nil, err
+		}
 		// Separate from the recorder's files, which a running app may be using.
 		dir := filepath.Join(*c.dir, "run")
 		if err := appenv.Write(dir, ca.PEM, true); err != nil {
-			return 2, err
+			return nil, err
 		}
-		vars, err := appenv.Vars(dir, *c.outListen)
+		vars, err := appenv.Vars(dir, outl.Addr().String())
 		if err != nil {
-			return 2, err
+			return nil, err
 		}
-		env := append(append(vars, "REPLAY=1"), expand(*c.set, addrs)...)
-		app, err := proc.Start(ctx, *c.app, command, env, nil, os.Stderr)
+		env := append(append(vars, "REPLAY=1", "REPLAY_TIME="+t.Time.UTC().Format(time.RFC3339)), expand(*c.set, addrs)...)
+		app, err := proc.Start(ctx, *c.app, expand(command, addrs), env, nil, stderr)
 		if err != nil {
-			return 2, err
+			return nil, err
 		}
 		defer app.Stop()
 	} else if len(t.Calls) > 0 {
-		fmt.Fprintln(os.Stderr, "warning: replay did not start the app, so its outbound calls may reach the real services")
+		fmt.Fprintln(stderr, "warning: replay did not start the app, so its outbound calls may reach the real services")
 	}
-	res, err := p.Run(ctx, *c.app)
-	if err != nil {
-		return 2, err
-	}
-	return report(t, res), nil
+	return p.Run(ctx, *c.app)
 }
 
 func report(t *tape.Tape, r *player.Result) int {

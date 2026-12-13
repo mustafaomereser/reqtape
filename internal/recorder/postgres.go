@@ -165,7 +165,7 @@ type pgConn struct {
 // pgStep is a client message that the server has yet to answer.
 type pgStep struct {
 	kind   byte
-	in     *capture
+	in     moment
 	query  []byte
 	stmt   *pgwire.Stmt
 	portal *pgwire.Portal
@@ -437,7 +437,7 @@ func (c *pgConn) add(s *pgStep, e *tape.Event) {
 		earlier = described(s.portal.Stmt)
 	}
 	c.r.add(s.in, earlier, e, s.size)
-	c.last, c.lastIn = e, s.in
+	c.last, c.lastIn = e, s.in.capture
 }
 
 // amend adds an error that arrived late to the last event.

@@ -32,7 +32,7 @@ func (r *Recorder) ServeRedis(l net.Listener) error {
 }
 
 type redisStep struct {
-	in      *capture
+	in      moment
 	name    string
 	command []byte
 	size    int
@@ -104,7 +104,7 @@ func (c *redisConn) sent(args [][]byte, size int) error {
 	}
 	if c.subscribed || resp.Subscribes(name) {
 		c.subscribed = true
-		if in != nil {
+		if in.capture != nil {
 			c.r.reject(fmt.Sprintf("Redis subscriptions are not recorded (%s)", name))
 		}
 		return nil

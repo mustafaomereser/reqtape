@@ -3,7 +3,10 @@ package wire
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
+	"math"
 	"slices"
+	"strconv"
 )
 
 // Column is the part of a column definition that identifies its content.
@@ -266,4 +269,55 @@ func appendLenenc(out, v []byte) []byte {
 		out = binary.LittleEndian.AppendUint64(append(out, 0xfe), uint64(n))
 	}
 	return append(out, v...)
+}
+
+// ParamTexts returns the n parameters of an execution in readable form, or nothing
+// if they cannot be decoded.
+func ParamTexts(args []byte, n int) []string {
+	flag := 5 + (n+7)/8
+	values := flag + 1 + 2*n
+	if n == 0 || len(args) < values || args[flag] != 1 {
+		return nil
+	}
+	bitmap, types, rest := args[5:], args[flag+1:], args[values:]
+	var out []string
+	for i := range n {
+		if bitmap[i/8]&(1<<(i%8)) != 0 {
+			out = append(out, "NULL")
+			continue
+		}
+		text := "…"
+		v, after, ok := mapBinary(nil, rest, types[2*i], func(b []byte) []byte {
+			text = strconv.Quote(string(b))
+			return b
+		})
+		if !ok {
+			return nil
+		}
+		switch types[2*i] {
+		case 0x01, 0x02, 0x03, 0x08, 0x09, 0x0d: // integers, little endian
+			var u uint64
+			for j, b := range v {
+				u |= uint64(b) << (8 * j)
+			}
+			text = strconv.FormatUint(u, 10)
+			if types[2*i+1]&0x80 == 0 { // signed
+				shift := 64 - 8*len(v)
+				text = strconv.FormatInt(int64(u<<shift)>>shift, 10)
+			}
+		case 0x04:
+			text = strconv.FormatFloat(float64(math.Float32frombits(binary.LittleEndian.Uint32(v))), 'g', -1, 32)
+		case 0x05:
+			text = strconv.FormatFloat(math.Float64frombits(binary.LittleEndian.Uint64(v)), 'g', -1, 64)
+		case 0x07, 0x0a, 0x0c:
+			if len(v) >= 5 {
+				text = fmt.Sprintf("%04d-%02d-%02d", binary.LittleEndian.Uint16(v[1:]), v[3], v[4])
+			}
+			if len(v) >= 8 {
+				text += fmt.Sprintf(" %02d:%02d:%02d", v[5], v[6], v[7])
+			}
+		}
+		out, rest = append(out, text), after
+	}
+	return out
 }

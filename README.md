@@ -36,6 +36,44 @@ You can also start the app yourself: run `replay record` without a command, then
 | could not run | 2 |
 | `INCOMPLETE RECORDING` | 3 |
 
+### Settings file
+
+Put the flags and the command in `replay.json`, and the commands get short: `replay record`, `replay run 8f3a12cd`.
+
+```json
+{
+  "cmd": ["php", "-S", "{app}", "-t", "public"],
+  "set": ["DB_PORT={mysql_port}"],
+  "db": "127.0.0.1:3306"
+}
+```
+
+Any flag of `record`, `run`, `test`, `reproduce`, `show` and `ui` can be used as a key. Flags on the command line win.
+
+### Looking into a recording
+
+`replay show 8f3a12cd` lists every query and call of the request with its parameters, duration and error. It also points out queries that ran many times in a loop. `replay ui` shows the same in the browser, at http://127.0.0.1:7357.
+
+### Tests
+
+Turn a recording into a test, so that the failure does not come back:
+
+```sh
+replay keep --expect 200 8f3a12cd   # copies it to replay-tests
+replay test                         # starts the app and replays every test, without a database
+```
+
+`replay test` exits with 1 if a request fails again, so it can run in CI next to your other tests. Masking is a best effort: look through a recording before you commit it.
+
+A test that depends on the date can use `REPLAY_TIME`, which replay sets to the time of the recording. replay does not change the clock itself.
+
+### In production
+
+- `--per-failure 10`: the same failure (method, path without IDs, status) is recorded at most 10 times an hour.
+- `--max-recordings 1000`: older recordings are deleted.
+- `--notify URL`: posts `{"text": "500 GET /order (replay run 8f3a12cd)"}` for each recording, which Slack and similar services understand. The query string is left out.
+- `replay rm --older-than 168h` deletes old recordings.
+
 ### Databases
 
 | Database | Flag | Address for the app | Flag for another local address (`run`) |

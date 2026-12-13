@@ -5,12 +5,15 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -23,10 +26,12 @@ type Tape struct {
 	DurationMS    int64     `json:"duration_ms"`
 	ServerVersion string    `json:"server_version"`
 	Masked        bool      `json:"masked"`
-	Request       Request   `json:"request"`
-	Response      Response  `json:"response"`
-	Events        []*Event  `json:"events"`
-	Calls         []*Call   `json:"calls,omitempty"`
+	// Expect is the status that "replay test" wants; 0 means anything but an error.
+	Expect   int      `json:"expect,omitempty"`
+	Request  Request  `json:"request"`
+	Response Response `json:"response"`
+	Events   []*Event `json:"events"`
+	Calls    []*Call  `json:"calls,omitempty"`
 	// Databases are the ones the app was given an address for.
 	Databases []string `json:"databases,omitempty"`
 	// PostgresSettings is what the server reports to every client that connects.
@@ -56,6 +61,17 @@ type Response struct {
 	Truncated bool   `json:"truncated,omitempty"` // Body is only the beginning
 }
 
+// Timing is in microseconds, counted from the start of the request.
+type Timing struct {
+	Start int64 `json:"start_us,omitempty"`
+	Took  int64 `json:"took_us,omitempty"`
+}
+
+// Since returns the timing of something that began at start and is over now.
+func (t *Tape) Since(start time.Time) Timing {
+	return Timing{Start: start.Sub(t.Time).Microseconds(), Took: time.Since(start).Microseconds()}
+}
+
 // Call is an outbound HTTP request and its response. Request headers are left
 // out on purpose: matching does not need them and they usually carry API keys.
 type Call struct {
@@ -66,6 +82,7 @@ type Call struct {
 	Header      http.Header `json:"header,omitempty"`
 	Body        []byte      `json:"body,omitempty"`
 	Error       string      `json:"error,omitempty"` // connection failed or was cut short
+	Timing
 }
 
 func (c *Call) String() string { return c.Method + " " + c.URL }
@@ -81,6 +98,7 @@ type Event struct {
 	Long     []byte   `json:"long,omitempty"`   // parameter data sent ahead of the execution
 	Response [][]byte `json:"response"`
 	Assumed  bool     `json:"assumed,omitempty"` // made up while recording read-only
+	Timing
 }
 
 func NewID() string {
@@ -105,12 +123,64 @@ func Save(dir string, t *Tape) error {
 	if err := Init(dir); err != nil {
 		return err
 	}
+	return write(dir, t, 0o600)
+}
+
+// Keep saves a recording that is meant to be shared, as a test.
+func Keep(dir string, t *Tape) error {
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return write(dir, t, 0o644)
+}
+
+// Remove deletes a recording.
+func Remove(dir, id string) error {
+	if !idPattern.MatchString(id) {
+		return fmt.Errorf("invalid recording ID: %q", id)
+	}
+	return os.Remove(filepath.Join(dir, id+".json"))
+}
+
+// Trim deletes the oldest recordings until at most n are left.
+func Trim(dir string, n int) error {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return err
+	}
+	type file struct {
+		id  string
+		mod time.Time
+	}
+	var files []file
+	for _, e := range entries {
+		id, ok := strings.CutSuffix(e.Name(), ".json")
+		if !ok || !idPattern.MatchString(id) {
+			continue
+		}
+		if info, err := e.Info(); err == nil {
+			files = append(files, file{id, info.ModTime()})
+		}
+	}
+	if len(files) <= n {
+		return nil
+	}
+	slices.SortFunc(files, func(a, b file) int { return a.mod.Compare(b.mod) })
+	for _, f := range files[:len(files)-n] {
+		if err := Remove(dir, f.id); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
+func write(dir string, t *Tape, perm os.FileMode) error {
 	b, err := json.MarshalIndent(t, "", " ")
 	if err != nil {
 		return err
 	}
 	path := filepath.Join(dir, t.ID+".json")
-	if err := os.WriteFile(path+".tmp", b, 0o600); err != nil {
+	if err := os.WriteFile(path+".tmp", b, perm); err != nil {
 		return err
 	}
 	return os.Rename(path+".tmp", path)

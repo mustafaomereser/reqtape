@@ -1,0 +1,32 @@
+# Pushing a tag such as v0.1.0 builds the programs and creates a release.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: go test ./internal/... .
+      - name: Build
+        env: { CGO_ENABLED: "0" }
+        run: |
+          mkdir dist
+          for target in linux/amd64 linux/arm64 darwin/amd64 darwin/arm64 windows/amd64 windows/arm64; do
+            export GOOS=${target%/*} GOARCH=${target#*/}
+            dir=$(mktemp -d) exe=replay
+            if [ "$GOOS" = windows ]; then exe=replay.exe; fi
+            go build -trimpath -ldflags "-s -w -X main.version=$GITHUB_REF_NAME" -o "$dir/$exe" .
+            cp LICENSE README.md "$dir"
+            name=replay_${GITHUB_REF_NAME}_${GOOS}_${GOARCH}
+            if [ "$GOOS" = windows ]; then (cd "$dir" && zip -q "$GITHUB_WORKSPACE/dist/$name.zip" ./*); else tar -czf "dist/$name.tar.gz" -C "$dir" .; fi
+          done
+          (cd dist && sha256sum * > checksums.txt)
+      - run: gh release create "$GITHUB_REF_NAME" dist/* --generate-notes
+        env: { GH_TOKEN: "${{ github.token }}" }

@@ -55,3 +55,17 @@ jobs:
           REPLAY_MYSQL8: 127.0.0.1:3308
           REPLAY_MONGO: 127.0.0.1:27017
           REPLAY_MONGO_LOGIN: 127.0.0.1:27019
+  # Without databases. Only on main, because these machines cost more.
+  other-systems:
+    if: github.ref == 'refs/heads/main'
+    strategy:
+      fail-fast: false
+      matrix: { os: [windows-latest, macos-latest] }
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with: { go-version-file: go.mod }
+      - run: go vet ./...
+      - run: go test ./...

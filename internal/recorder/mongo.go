@@ -31,7 +31,7 @@ func (r *Recorder) ServeMongo(l net.Listener) error {
 }
 
 type mongoStep struct {
-	in      *capture
+	in      moment
 	name    string
 	command []byte
 	size    int
