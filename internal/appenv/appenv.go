@@ -4,12 +4,15 @@ package appenv
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"net"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
+	"time"
 )
 
 // Write stores the CA bundle and PHP settings that Vars refers to. When replaying,
@@ -34,10 +37,41 @@ func Write(dir string, ca []byte, replaying bool) error {
 	// PHP's curl ignores curl.cainfo when openssl.cafile is set.
 	path := "\"" + filepath.ToSlash(caFile(dir)) + "\"\n"
 	ini := "openssl.cafile=" + path + "curl.cainfo=" + path
+	prepend := filepath.Join(phpDir(dir), "reqtape-prepend.php")
+	if err := os.WriteFile(prepend, []byte(prependPHP()), 0o644); err != nil {
+		return err
+	}
+	ini += "auto_prepend_file=\"" + filepath.ToSlash(prepend) + "\"\n"
 	if replaying {
 		ini += "allow_url_fopen=Off\nSMTP=127.0.0.1\nsmtp_port=1\nsendmail_path=\"reqtape-mail-disabled\"\n"
 	}
 	return os.WriteFile(filepath.Join(phpDir(dir), "reqtape.ini"), []byte(ini), 0o644)
+}
+
+// prependPHP runs before every PHP script. PHP's built-in server keeps the
+// environment out of $_SERVER, which is the only place where Guzzle looks for
+// proxy settings outside the command line. HTTP_PROXY is left out: Guzzle ignores
+// it there on purpose, since a request header could set it. A prepend file the
+// app already has still runs.
+func prependPHP() string {
+	out := `<?php
+// Written by reqtape.
+foreach (['HTTPS_PROXY', 'https_proxy', 'NO_PROXY', 'no_proxy'] as $reqtapeName) {
+    if (!isset($_SERVER[$reqtapeName]) && ($reqtapeValue = getenv($reqtapeName)) !== false) {
+        $_SERVER[$reqtapeName] = $reqtapeValue;
+    }
+}
+unset($reqtapeName, $reqtapeValue);
+`
+	if php, err := exec.LookPath("php"); err == nil {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if before, err := exec.CommandContext(ctx, php, "-r", "echo ini_get('auto_prepend_file');").Output(); err == nil && len(bytes.TrimSpace(before)) > 0 {
+			quoted := strings.NewReplacer(`\`, `\\`, `'`, `\'`).Replace(string(bytes.TrimSpace(before)))
+			out += "require '" + quoted + "';\n"
+		}
+	}
+	return out
 }
 
 // Vars returns the KEY=VALUE pairs an app has to be started with.

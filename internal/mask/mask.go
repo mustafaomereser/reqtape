@@ -34,6 +34,9 @@ func Tape(t *tape.Tape, extra, keep []string) (*tape.Tape, error) {
 		return nil, err
 	}
 	return m.tape(t, func(table, name string, v []byte) []byte {
+		if listed(m.keep, table, name) {
+			return v
+		}
 		if m.sensitive(table, name) {
 			return m.scramble(v)
 		}
@@ -49,7 +52,7 @@ func (m *masker) tape(t *tape.Tape, f fieldFunc) (*tape.Tape, error) {
 	out := *t
 	out.Masked = true
 	out.Request.URI = uri(t.Request.URI, visit)
-	out.Request.Header = headers(t.Request.Header, visit)
+	out.Request.Header = m.headers(t.Request.Header, visit)
 	out.Request.Body = document(t.Request.Body, t.Request.Header.Get("Content-Type"), visit)
 
 	body, err := decode(t.Response.Body, t.Response.Encoding)
@@ -88,7 +91,7 @@ func (m *masker) calls(list []*tape.Call, visit visitor) ([]*tape.Call, error) {
 		if err != nil && c.Error == "" {
 			return nil, fmt.Errorf("outbound response: %w", err)
 		}
-		n.Header = headers(c.Header, visit)
+		n.Header = m.headers(c.Header, visit)
 		n.Body = document(body, c.Header.Get("Content-Type"), visit)
 		if !bytes.Equal(n.Body, c.Body) {
 			n.Header.Del("Content-Encoding")
@@ -130,7 +133,7 @@ func decode(b []byte, encoding string) ([]byte, error) {
 	return out, err
 }
 
-func headers(h http.Header, visit visitor) http.Header {
+func (m *masker) headers(h http.Header, visit visitor) http.Header {
 	out := h.Clone()
 	for name, values := range out {
 		for i, v := range values {
@@ -140,14 +143,14 @@ func headers(h http.Header, visit visitor) http.Header {
 				for j, p := range parts {
 					k, v, ok := strings.Cut(p, "=")
 					if ok {
-						parts[j] = k + "=" + cookie(k, v, visit)
+						parts[j] = k + "=" + m.cookie(k, v, visit)
 					}
 				}
 				values[i] = strings.Join(parts, ";")
 			case "Set-Cookie":
 				first, rest, _ := strings.Cut(v, ";")
 				k, v, _ := strings.Cut(first, "=")
-				values[i] = k + "=" + cookie(k, v, visit)
+				values[i] = k + "=" + m.cookie(k, v, visit)
 				if rest != "" {
 					values[i] += ";" + rest
 				}
@@ -176,12 +179,13 @@ func headers(h http.Header, visit visitor) http.Header {
 }
 
 // cookie treats long values as session identifiers whatever they are called.
-func cookie(name, v string, visit visitor) string {
-	if len(v) >= 16 {
+func (m *masker) cookie(name, v string, visit visitor) string {
+	name = strings.TrimSpace(name)
+	if len(v) >= 16 && !listed(m.keep, "", name) {
 		name = "cookie"
 	}
 	b := []byte(v)
-	return string(rewrite(b, urlUnits(b, false), func(v []byte) []byte { return visit(strings.TrimSpace(name), v) }))
+	return string(rewrite(b, urlUnits(b, false), func(v []byte) []byte { return visit(name, v) }))
 }
 
 func events(list []*tape.Event, f fieldFunc) ([]*tape.Event, error) {

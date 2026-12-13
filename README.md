@@ -160,7 +160,12 @@ A value gets the same substitute everywhere in a recording, with the same length
 
 Add fields with `--mask customers.name,notes`, exclude some with `--keep page_token`, or turn it off with `--no-mask`.
 
-Masking is a best effort, so **treat recordings as confidential anyway**. Plain names, addresses in free text, images and uploaded binary files are not recognized. Masking also changes behavior that depends on the real value, for example checking a password against its hash or verifying a signed token. Such requests may need `--keep`.
+Masking is a best effort, so **treat recordings as confidential anyway**. Plain names, addresses in free text, images and uploaded binary files are not recognized. Masking also changes behavior that depends on the real value, for example checking a password against its hash or verifying a signed token. Fields and cookies listed in `--keep` are stored exactly as they are. A logged-in request needs its session cookie, and sometimes what the login is checked against:
+
+```sh
+reqtape record --keep 'wordpress_*,user_pass' ...      # WordPress
+reqtape record --keep '*-session,XSRF-TOKEN' ...     # Laravel
+```
 
 ## Limitations
 
@@ -174,7 +179,7 @@ Masking is a best effort, so **treat recordings as confidential anyway**. Plain 
 - Redis Cluster and Sentinel are not supported, and messages from subscriptions are not recorded. In the results of a Redis transaction, personal data is only masked if its content gives it away.
 - MongoDB: only one server is used, with neither failover nor reads from secondaries. Change streams are not supported.
 - Local files, such as PHP session files, the clock and random values are not recorded.
-- Outbound calls are only captured if the HTTP client honors proxy variables. PHP streams (`file_get_contents`) do not. For Java, reqtape sets `JAVA_TOOL_OPTIONS`, which covers `java.net.http` and `HttpURLConnection`. Node.js needs a version that supports `NODE_USE_ENV_PROXY`. Go and .NET on Windows do not trust the generated certificate, and Go never proxies calls to localhost.
+- Outbound calls are only captured if the HTTP client honors proxy variables. PHP streams (`file_get_contents`) do not. Guzzle, and so Laravel's `Http`, ignores them for `http://` URLs unless PHP runs on the command line, so a replay calls such a service for real. For `https://`, reqtape passes them to Guzzle under `php -S`, except with a router script on PHP 8.3 and older (`php artisan serve` uses one); start such apps with `php -S {app} -t public` instead. For Java, reqtape sets `JAVA_TOOL_OPTIONS`, which covers `java.net.http` and `HttpURLConnection`. Node.js needs a version that supports `NODE_USE_ENV_PROXY`. Go and .NET on Windows do not trust the generated certificate, and Go never proxies calls to localhost.
 - **Anything else the app sends during a replay is real.** That includes SMTP, raw sockets and the uncaptured clients above. For PHP, `mail()` and URL streams are disabled.
 - `LOAD DATA LOCAL` and WebSockets are not supported.
 

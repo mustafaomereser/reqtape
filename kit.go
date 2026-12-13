@@ -38,7 +38,7 @@ func recordFlags(fs *flag.FlagSet) recordSettings {
 		upstreamCA: fs.String("upstream-ca", "", "PEM file with extra CAs to trust for databases and outbound calls"),
 		noMask:     fs.Bool("no-mask", false, "store passwords, tokens and personal data as they are"),
 		mask:       fs.String("mask", "", "more fields to mask, comma separated: name or table.column, * allowed"),
-		keep:       fs.String("keep", "", "fields not to mask by name, comma separated"),
+		keep:       fs.String("keep", "", "fields and cookies to store as they are, comma separated, * allowed"),
 	}
 }
 
