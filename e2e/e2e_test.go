@@ -17,6 +17,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -26,14 +27,21 @@ import (
 	"github.com/mustafaomereser/reqtape/internal/tape"
 )
 
+var given sync.Map // the addresses that freeAddr returned
+
 func freeAddr(t *testing.T) string {
 	t.Helper()
-	l, err := proc.Reserve()
-	if err != nil {
-		t.Fatal(err)
+	for {
+		l, err := proc.Reserve()
+		if err != nil {
+			t.Fatal(err)
+		}
+		addr := l.Addr().String()
+		l.Close()
+		if _, again := given.LoadOrStore(addr, true); !again {
+			return addr
+		}
 	}
-	defer l.Close()
-	return l.Addr().String()
 }
 
 func port(addr string) string { _, p, _ := net.SplitHostPort(addr); return p }
