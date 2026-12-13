@@ -90,7 +90,7 @@ func main() {
 	case "rm":
 		err = remove(os.Args[2:])
 	case "version":
-		fmt.Println(version)
+		fmt.Println(programVersion())
 	case "cloudflare":
 		err = cloudflare(os.Args[2:])
 	case "fetch":

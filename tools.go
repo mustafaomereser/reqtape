@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"runtime/debug"
 	"strings"
 	"syscall"
 	"time"
@@ -21,7 +22,18 @@ import (
 	"github.com/mustafaomereser/reqtape/internal/view"
 )
 
-var version = "development" // set when a release is built
+var version string // set when a release is built
+
+// programVersion also knows the version of a "go install".
+func programVersion() string {
+	if version != "" {
+		return version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok && info.Main.Version != "" {
+		return info.Main.Version
+	}
+	return "development"
+}
 
 func show(args []string) error {
 	fs := flag.NewFlagSet("show", flag.ExitOnError)
