@@ -9,6 +9,8 @@ import (
 	"net"
 	"os"
 	"os/exec"
+	"strconv"
+	"strings"
 	"time"
 )
 
@@ -37,7 +39,7 @@ func Start(ctx context.Context, addr string, command, env []string, stdout, stde
 	}
 	a := &App{exited: make(chan struct{}), kill: attach(cmd)}
 	go func() { cmd.Wait(); close(a.exited) }()
-	for !open(addr) {
+	for i := 0; !ready(addr, i < 40) || !open(addr); i++ {
 		select {
 		case <-a.exited:
 			a.kill()
@@ -64,6 +66,34 @@ func (a *App) Exited() bool {
 	default:
 		return false
 	}
+}
+
+// ready reports whether connecting to addr makes sense. Some servers, such as .NET's
+// HttpListener, crash if a client connects while they are still starting, so
+// where the system tells who is listening, they get a moment after that. If not
+// strict, ports that are forwarded by the system and have no listener count too.
+func ready(addr string, strict bool) bool {
+	_, port, err := net.SplitHostPort(addr)
+	n, err2 := strconv.Atoi(port)
+	if err != nil || err2 != nil {
+		return true
+	}
+	known := false
+	for _, name := range []string{"/proc/net/tcp", "/proc/net/tcp6"} { // Linux only
+		list, err := os.ReadFile(name)
+		if err != nil {
+			continue
+		}
+		known = true
+		for line := range strings.Lines(string(list)) {
+			// number, local address, remote address, state (0A is LISTEN)
+			if f := strings.Fields(line); len(f) > 3 && f[3] == "0A" && strings.HasSuffix(f[1], fmt.Sprintf(":%04X", n)) {
+				time.Sleep(50 * time.Millisecond)
+				return true
+			}
+		}
+	}
+	return !known || !strict
 }
 
 func open(addr string) bool {
